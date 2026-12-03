@@ -1,0 +1,14 @@
+{
+  "name": "twin-rails-park-tycoon",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Twin Rails Park Tycoon: an original single-file HTML5 isometric theme park management game",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="Twin Rails Park Tycoon: build and run a theme park. An isometric management game in one HTML file.">
+<meta name="theme-color" content="#f2643d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23a9d8ef'/%3E%3Ccircle cx='46' cy='18' r='9' fill='%23f6b93b'/%3E%3Cpath d='M0 64Q16 30 34 54Q46 38 64 64Z' fill='%236cc24a'/%3E%3Cpath d='M4 52C16 14 26 14 33 34C37 46 41 46 44 38C48 28 54 34 60 46' fill='none' stroke='%23d24b27' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+<title>Twin Rails Park Tycoon</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+<div id="ui"></div>
+<script>
+// Early error trap: installed before any module so load-time errors of
+// individual source files are captured. 80-ui shows them in the error badge.
+(function () {
+  var E = window.__errs = { count: 0, last: '', list: [] };
+  function add(msg, src, line) {
+    E.count++;
+    E.last = String(msg) + (src ? ' @ ' + String(src).replace(/^.*\//, '') + (line ? ':' + line : '') : '');
+    if (E.list.length < 50) E.list.push(E.last);
+    if (window.G && G.events) { try { G.events.emit('error', E); } catch (e) {} }
+  }
+  window.__addErr = add;
+  window.addEventListener('error', function (e) {
+    add(e.message || 'error', e.filename, e.lineno);
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    add('unhandled rejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+  });
+  window.__BUILD = { stamp: '__BUILD_STAMP__', files: '__BUILD_FILES__', kind: '__BUILD_KIND__' };
+})();
+</script>
+<!--__SCRIPTS__-->
+</body>
+</html>
