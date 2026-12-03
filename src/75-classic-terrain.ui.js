@@ -120,7 +120,10 @@
       case 5: {
         const chk = (Math.floor(u * 2) + Math.floor(v * 2)) & 1;
         if (chk) { r = 64; g = 66; b = 72; }
-        k = n < 0.1 ? 0.95 : 1;
+        // glazed tiles: a lit near edge and a shaded far edge per square, and wear specks
+        const fu = u * 2 - Math.floor(u * 2), fv = v * 2 - Math.floor(v * 2);
+        k = n < 0.16 ? 0.93 : n > 0.92 ? 1.05 : 1;
+        if (fu < 0.06 || fv < 0.06) k = chk ? 1.18 : 1.03; else if (fu > 0.94 || fv > 0.94) k = chk ? 0.85 : 0.9;
         break;
       }
       case 7:

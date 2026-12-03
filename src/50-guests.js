@@ -3,8 +3,9 @@
 // ride protocol (docs/api-rides.md section 3), shopping, thoughts.
 // SIM LAYER: no DOM access. Reference: docs/api-guests.md.
 //
-// A guest is one plain object in G.state.guests.list: the walker fields of
-// G.walk (x, y, z, dir, ...) plus
+// A guest is one object of plain data in G.state.guests.list (a Guest: see "guest
+// objects" below for the late fields, set and cleared with put / drop): the walker
+// fields of G.walk (x, y, z, dir, ...) plus
 //   id, num, name?   G.newId, running number of the default name, player's name
 //   look             G.peepLook code including the held item
 //   s                state (ST below)          tg, it   target ride / shop id, item id
@@ -120,10 +121,91 @@
     g.look = look;
   }
 
+  // ------------------------------------------------------------ guest objects
+  // V8 gives the objects built alike one hidden class, and the guest code runs fast while its
+  // property loads meet one class only. A guest used to get some fields when they were first
+  // needed and lose them again (delete), so a park held a few dozen classes of guest and every
+  // load of the brain took the slow, megamorphic way (a third of a tick). So a guest has every
+  // late field (LATE) from the start, undefined while unset, and they are set and cleared only
+  // through put / drop. A save (and G.debug.hash) stays byte for byte what it was: JSON leaves out
+  // what is undefined, and Guest.prototype.toJSON writes the late fields after the others in the
+  // order they were set (guest.lt, hidden: one letter per field), as an object that gained and
+  // lost them one by one listed them.
+  var LATE = ['sg', 'ate', 'vd', 'wp', 'wh', 'ph', 'hm', 'lw', 'hl', 'hi', 'ho', 'nx', 'nv', 'ni', 'name'];
+  var LATE_CH = Object.create(null);
+  for (var li = 0; li < LATE.length; li++) LATE_CH[LATE[li]] = String.fromCharCode(97 + li);
+  function Guest() { Object.defineProperty(this, 'lt', { value: '', writable: true }); }
+  Object.defineProperty(Guest.prototype, 'toJSON', {
+    value: function () {
+      var lt = this.lt, i, k;
+      for (i = 1; i < lt.length; i++) if (lt.charCodeAt(i) < lt.charCodeAt(i - 1)) break;
+      if (i >= lt.length) return this;               // (set in the order of LATE: as the object lists them)
+      var out = {}, keys = Object.keys(this);
+      for (i = 0; i < keys.length; i++) if (!LATE_CH[keys[i]]) out[keys[i]] = this[keys[i]];
+      for (i = 0; i < lt.length; i++) { k = LATE[lt.charCodeAt(i) - 97]; out[k] = this[k]; }
+      return out;
+    },
+  });
+  /** Give the guest late field k (LATE) the value v. */
+  function put(g, k, v) {
+    var lt = g.lt;
+    if (lt === undefined) { g[k] = v; return; }      // (a guest kept as he was read, see adopt)
+    if (lt.indexOf(LATE_CH[k]) < 0) g.lt = lt + LATE_CH[k];
+    g[k] = v;
+  }
+  /** Clear late field k. */
+  function drop(g, k) {
+    var lt = g.lt;
+    if (lt === undefined) { delete g[k]; return; }
+    var i = lt.indexOf(LATE_CH[k]);
+    if (i >= 0) g.lt = lt.slice(0, i) + lt.slice(i + 1);
+    if (g[k] !== undefined) g[k] = undefined;       // (also when it was set behind put's back: a test)
+  }
+  /** The late fields, all unset, after the others (by name: see copyFields). */
+  function lateFields(g) {
+    g.sg = undefined; g.ate = undefined; g.vd = undefined; g.wp = undefined; g.wh = undefined; g.ph = undefined; g.hm = undefined;
+    g.lw = undefined; g.hl = undefined; g.hi = undefined; g.ho = undefined; g.nx = undefined; g.nv = undefined; g.ni = undefined;
+    g.name = undefined;
+  }
+  /**
+   * The fields of a guest other than the late ones, copied in the order create() makes them (one
+   * by one by name: an object given fields through g[key] becomes a slow dictionary in V8).
+   */
+  function copyFields(g, o) {
+    g.id = o.id; g.num = o.num; g.x = o.x; g.y = o.y; g.z = o.z; g.dir = o.dir; g.vx = o.vx; g.vy = o.vy;
+    g.n = o.n; g.m = o.m; g.gx = o.gx; g.gy = o.gy; g.zm = o.zm; g.za = o.za; g.ze = o.ze; g.zb = o.zb;
+    g.tx = o.tx; g.ty = o.ty; g.tz = o.tz; g.lane = o.lane; g.off = o.off; g.speed = o.speed; g.look = o.look;
+    g.s = o.s; g.tg = o.tg; g.it = o.it; g.w = o.w; g.t = o.t; g.tk = o.tk; g.in = o.in; g.cash = o.cash;
+    g.c0 = o.c0; g.hap = o.hap; g.en = o.en; g.hun = o.hun; g.thi = o.thi; g.bat = o.bat; g.nau = o.nau;
+    g.p0 = o.p0; g.p1 = o.p1; g.tol = o.tol; g.pt = o.pt; g.stay = o.stay; g.t0 = o.t0; g.sp = o.sp;
+    g.rd = o.rd; g.nr = o.nr; g.fav = o.fav; g.fs = o.fs; g.kn = o.kn; g.inv = o.inv; g.th = o.th;
+    g.lo = o.lo; g.nc = o.nc; g.dg = o.dg; g.ch = o.ch; g.dt = o.dt; g.q = o.q; g.qi = o.qi; g.qv = o.qv;
+    g.seat = o.seat; g.lp = o.lp; g.lf = o.lf; g.wm = o.wm; g.wi = o.wi; g.wt = o.wt; g.rs = o.rs;
+    return g;
+  }
+  var FIELDS = Object.keys(copyFields(new Guest(), {}));
+  /**
+   * A guest read from a save as a Guest that saves the same. One whose fields are not those of
+   * create() in its order followed by late ones (a save of an older build) stays as it was read.
+   */
+  function adopt(o) {
+    if (o instanceof Guest) return o;
+    var keys = Object.keys(o), lt = '', i, k, n = keys.length;
+    while (n > 0 && LATE_CH[keys[n - 1]]) lt = LATE_CH[keys[--n]] + lt;
+    if (n !== FIELDS.length) return o;
+    for (i = 0; i < n; i++) if (keys[i] !== FIELDS[i]) return o;
+    var g = copyFields(new Guest(), o);
+    lateFields(g);
+    for (i = 0; i < lt.length; i++) { k = LATE[lt.charCodeAt(i) - 97]; g[k] = o[k]; }
+    g.lt = lt;
+    return g;
+  }
+
   // ----------------------------------------------------------------- lifecycle
   function create() {
-    var st = state(), cfg = st.cfg, rng = G.rng;
-    var g = Wk.vary(Wk.init({ id: G.newId(), num: ++st.num }), rng);
+    var st = state(), cfg = st.cfg, rng = G.rng, g = new Guest();
+    g.id = G.newId(); g.num = ++st.num;
+    g = Wk.vary(Wk.init(g), rng);
     g.look = L.random(rng);
     g.s = ST.ARRIVE; g.tg = 0; g.it = ''; g.w = 0; g.t = tickNow; g.tk = 0; g.in = 0;
     g.cash = Math.round((cfg.cashMin + rng.float() * (cfg.cashMax - cfg.cashMin)) / 10) * 10;
@@ -146,6 +228,7 @@
     g.q = 0; g.qi = 0; g.qv = 0; g.seat = -1; g.lp = 0;
     g.lf = tickNow; g.wm = 0;
     g.wi = ''; g.wt = NEVER; g.rs = 0;
+    lateFields(g);
     return g;
   }
   function add(g) {
@@ -283,7 +366,7 @@
       tot.why.lost = (tot.why.lost || 0) + 1;
       if (G.park.noteVisit) G.park.noteVisit(0);
     }
-    g.lw = 1;
+    put(g, 'lw', 1);
     g.lo = Math.max(g.lo, STUCK);
     g.w = tickNow + WAIT_OUT + (g.id & 31);
     Wk.stop(g);
@@ -502,7 +585,7 @@
     // was going (g.nx) and by which line (g.nv). Any other choice forgets an older journey.
     if (via) takeLine(g, via, qi, qo, ride.id, '');
     else {
-      if (g.nx) { delete g.nx; delete g.nv; delete g.ni; }
+      if (g.nx) { drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni'); }
       // A line with huts at several stations, taken for the trip itself: he boards at the nearest.
       var a = facts[ride.id], tp = a && a.tp, q = ride;
       if (tp && tp.ins.length > 1) {
@@ -514,8 +597,8 @@
   /** Walk to platform q of a ride (the ride itself or one of its halts) to board there; qo: where he gets off (null: wherever the ride puts him). */
   function goBoard(g, ride, q, qo) {
     var st = state(), w = st.way || (st.way = {});
-    if (q && q !== ride) g.hi = q.id; else if (g.hi) delete g.hi;
-    if (qo) g.ho = qo.id; else if (g.ho) delete g.ho;
+    if (q && q !== ride) put(g, 'hi', q.id); else if (g.hi) drop(g, 'hi');
+    if (qo) put(g, 'ho', qo.id); else if (g.ho) drop(g, 'ho');
     g.s = ST.GORIDE; g.tg = ride.id; g.t = tickNow;
     w[q ? q.id : ride.id] = (w[q ? q.id : ride.id] || 0) + 1;
   }
@@ -524,8 +607,8 @@
    * a goal: a ride or a stall (its id; item: what he wants to buy there) or the way home (HOME).
    */
   function takeLine(g, line, qi, qo, goal, item) {
-    g.nx = goal; g.nv = line.id;
-    if (item) g.ni = item; else if (g.ni) delete g.ni;
+    put(g, 'nx', goal); put(g, 'nv', line.id);
+    if (item) put(g, 'ni', item); else if (g.ni) drop(g, 'ni');
     goBoard(g, line, qi, qo);
   }
   var HOME = -1;               // g.nx of a guest who takes a line to the park gate
@@ -620,7 +703,7 @@
    * be anywhere on that journey: whatever interrupts it, he goes on leaving on foot).
    */
   function lineHome(g) {
-    g.hm = 1;
+    put(g, 'hm', 1);
     var gate = P.entrances()[0];
     if (!gate || !lines.length || g.nau > UNEASY) return false;
     var far = Math.abs(gate.x + 0.5 - g.x) + Math.abs(gate.y + 0.5 - g.y);
@@ -722,12 +805,12 @@
     else if (i < 3 && ((R.def(ride) || {}).height || 0) >= VIEW_H) say(g, 'rideView', ride.id);
     else if (joy < 4 && tickNow - g.t < SHORT_RIDE) say(g, 'rideShort', ride.id);
     // A great ride leaves some guests wanting something to take home (needs() and impulse() act on it).
-    if (joy > 9 && queasy <= 25 && !g.inv.plush && G.rng.chance(PLUSH_WISH)) g.wp = tickNow;
+    if (joy > 9 && queasy <= 25 && !g.inv.plush && G.rng.chance(PLUSH_WISH)) put(g, 'wp', tickNow);
     else if (joy > TREAT_JOY && g.nau < UNEASY && treats.length && !g.wi && tickNow - g.wt >= TREAT_REST && G.rng.chance(TREAT_RIDE)) fancy(g, 'sweet');
     // (a balloon does not survive a wild ride: it is gone, and he may come to want another)
     if (g.inv.bal && i >= BALLOON_RIDE && G.rng.chance(BALLOON_GONE)) { delete g.inv.bal; refreshLook(g); mood(g, -1); say(g, 'balloonGone', ride.id); }
     if (g.ph === ride.id) buyPhoto(g, ride, e);
-    delete g.ph;
+    drop(g, 'ph');
     g.rd.push(ride.id);
     if (g.rd.length > RIDES_KEPT) g.rd.shift();
     g.nr++;
@@ -745,7 +828,7 @@
     // Off the train where he wanted to be: on to the ride he took it for, if it still suits him.
     if (g.nx) {
       var home = g.nx === HOME, item = g.ni, goal = g.nv === ride.id && !home ? R.get(g.nx) : null, fa = goal ? facts[goal.id] : null;
-      delete g.nx; delete g.nv; delete g.ni;
+      drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni');
       if (home) { count('hops'); count('hopsHome'); g.s = ST.LEAVE; g.tg = 0; g.w = 0; }
       else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist('ride:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
         count('hops');
@@ -824,7 +907,7 @@
     if (!active() || !info || !info.guests) return;
     for (var i = 0; i < info.guests.length; i++) {
       var g = byId[info.guests[i]];
-      if (g && g.s === ST.RIDE) g.ph = ride.id;
+      if (g && g.s === ST.RIDE) put(g, 'ph', ride.id);
     }
   });
 
@@ -868,7 +951,7 @@
       if (info.reason === 'done') { afterRide(g, ride, info); return; }
       // Let off without the ride he paid for (it was closed, broke down, was pulled down): the fare goes back.
       var shut = info.reason === 'closed' || info.reason === 'demolished';
-      delete g.ph;
+      drop(g, 'ph');
       refundRide(g, ride);
       mood(g, shut ? -2 : -4);
       say(g, shut ? 'rideShut' : ride.broken && DOORS[ride.broken.kind] ? 'rideDoors' : 'rideBroke', ride.id);
@@ -985,7 +1068,7 @@
     g.s = ST.BUY; g.w = tickNow + 24; g.tg = shop.id; g.it = id;
     if (it.kind === 'food' || it.kind === 'drink') {
       inv.f = id; inv.ft = sale.time || 100;
-      if (it.kind === 'food' && !it.treat) g.ate = tickNow;      // (a sweet is no meal)
+      if (it.kind === 'food' && !it.treat) put(g, 'ate', tickNow);      // (a sweet is no meal)
       if (ef.happiness) mood(g, ef.happiness);
     } else if (it.kind === 'service') {
       if (ef.cash) { g.cash += ef.cash; g.c0 += ef.cash; g.nc = 0; g.w = tickNow + (sale.time || 60); }
@@ -997,7 +1080,7 @@
       else if (c === 'map') { inv.map = 1; g.lo = 0; say(g, 'gotMap'); }
       else if (c === 'hat') inv.hat = 1;
       else if (c) inv[c] = (inv[c] | 0) + 1;
-      if (c === 'plush') delete g.wp;
+      if (c === 'plush') drop(g, 'wp');
       // a T-shirt is worn at once, in the stall's colour (the nearest shirt colour)
       if (c === 'tshirt' && L.withShirt) g.look = L.withShirt(g.look, L.shirtNear(shop.colors && shop.colors[0]));
       if (ef.happiness) mood(g, ef.happiness);
@@ -1041,7 +1124,7 @@
     delete inv.f; delete inv.ft;
     if (it) {
       applyEffects(g, it.effects, true);
-      if (it.kind === 'food' && !it.treat) g.ate = tickNow;   // a full stomach for a while (afterRide)
+      if (it.kind === 'food' && !it.treat) put(g, 'ate', tickNow);   // a full stomach for a while (afterRide)
       if (it.litter) inv.tr = 10 + (g.id & 15);
     }
     refreshLook(g);
@@ -1154,15 +1237,15 @@
     // what the mood asks for: a plush toy after a great ride (while the wish lasts), a hat in the sun
     // (asked once: a guest who finds it too dear or has not the money lets the wish go)
     if (g.wp) {
-      if (tickNow - g.wp > WISH || g.cash < 2 * S.priceOfItem('plush')) delete g.wp;
-      else { r = seek(g, 'plush', 1.3); if (r === 1) return true; if (r < 0) delete g.wp; }
+      if (tickNow - g.wp > WISH || g.cash < 2 * S.priceOfItem('plush')) drop(g, 'wp');
+      else { r = seek(g, 'plush', 1.3); if (r === 1) return true; if (r < 0) drop(g, 'wp'); }
     }
     if (!g.wi) whim(g);
     // (one guest in three is the kind who goes looking for a hat; the others take one when they pass the shop)
     if (sun && !inv.hat && g.id % 3 === 0 && g.hap > 40 && g.cash >= 2 * S.priceOfItem('hat') && !(tickNow - g.wh < WISH) && (g.id + (tickNow >> 7)) % 4 === 0) {
       r = seek(g, 'hat', 1.2);
       if (r === 1) return true;
-      g.wh = tickNow;
+      put(g, 'wh', tickNow);
     }
     return false;
   }
@@ -1230,7 +1313,7 @@
     }
     if (told) say(g, 'signed', told);
     if (g.lo > 0) g.lo = 0;
-    g.sg = tickNow;
+    put(g, 'sg', tickNow);
   }
   function passBy(g, ids) {
     for (var k = 0; k < ids.length; k++) {
@@ -1548,7 +1631,7 @@
     var full = (agg.n || 0) / CROWDED;
     if ((g.id & 7) === 0) p = Math.max(p, ROWDY * Math.min(ROWDY_MOST, full * full));
     if (!G.rng.chance(p)) return;
-    if (G.staff && typeof G.staff.guardNear === 'function' && G.staff.guardNear(g.x, g.y, GUARD_SIGHT)) { g.vd = tickNow; count('deterred'); return; }
+    if (G.staff && typeof G.staff.guardNear === 'function' && G.staff.guardNear(g.x, g.y, GUARD_SIGHT)) { put(g, 'vd', tickNow); count('deterred'); return; }
     if (P.breakItem(g.tx, g.ty, g.tz)) {
       say(g, 'vandal');
       state().tot.vandalism++;
@@ -2009,7 +2092,7 @@
   function putBack(g) {
     if (!Wk.placeOnPath(g, g.tx, g.ty, g.tz < 0 ? undefined : g.tz, g.dir)) Wk.placeFree(g, g.x, g.y);
     g.s = g.hl ? ST.LEAVE : ST.WALK;
-    delete g.hl;
+    drop(g, 'hl');
   }
 
   /** Rename: {id, name} (empty name: back to the default). */
@@ -2018,7 +2101,7 @@
     check: function (a) { return byId[a.id] ? G.ok(0) : G.fail('guest.err.gone'); },
     apply: function (a) {
       var g = byId[a.id], name = String(a.name || '').trim().slice(0, 32);
-      if (name) g.name = name; else delete g.name;
+      if (name) put(g, 'name', name); else drop(g, 'name');
     },
   });
   /** Pick a guest up: {id}. He leaves his queue or bench and is hidden until dropped. */
@@ -2034,7 +2117,7 @@
       var g = byId[a.id];
       release(g);
       Wk.stop(g);
-      if (g.s === ST.LEAVE) g.hl = 1;         // on his way home: he still is when he is put down
+      if (g.s === ST.LEAVE) put(g, 'hl', 1);         // on his way home: he still is when he is put down
       g.s = ST.HELD; g.tg = 0; g.w = 0;
     },
   });
@@ -2054,7 +2137,7 @@
     },
     apply: function (a, r) {
       var g = byId[a.id];
-      if (r.back) putBack(g); else { Wk.placeOnPath(g, a.x, a.y, r.z); g.s = g.hl ? ST.LEAVE : ST.WALK; delete g.hl; }
+      if (r.back) putBack(g); else { Wk.placeOnPath(g, a.x, a.y, r.z); g.s = g.hl ? ST.LEAVE : ST.WALK; drop(g, 'hl'); }
       g.tk = tickNow + 30; g.lo = 0;
     },
     where: function () { return null; },
@@ -2117,13 +2200,14 @@
       byId = {};
       tickNow = state.clock ? state.clock.tick : 0;
       for (var i = 0; i < list.length; i++) {
-        byId[list[i].id] = list[i];
         if (list[i].s === ST.HELD) putBack(list[i]);          // the hand that held him is not saved
         if (list[i].lf === undefined) { list[i].lf = tickNow; list[i].wm = list[i].s === ST.LEAVE ? 1 : 0; }      // a save from before boredom and word of mouth
         if (list[i].wi === undefined) { list[i].wi = ''; list[i].wt = NEVER; }
         if (list[i].rs === undefined) list[i].rs = 0;         // ... from before a visit ended for a reason      // ... from before treats were wished for
         if (!list[i].kn) list[i].kn = [];                     // ... from before guests knew of rides out of sight
         if (list[i].dt === undefined) list[i].dt = 0;         // ... from before dirt was counted (module version 1)
+        list[i] = adopt(list[i]);
+        byId[list[i].id] = list[i];
       }
       crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; stale = true; anyGone = false;
       if (state.guests.sv && !unpackSurvey(state.guests.sv)) delete state.guests.sv;     // (stale stays true: surveyed on the next tick)

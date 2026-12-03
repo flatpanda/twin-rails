@@ -6,6 +6,7 @@
   var G = globalThis.G;
 
   var LIMIT = 65535; // dictionary reset threshold
+  var SLOTS = 1 << 17, MASK = SLOTS - 1, SHIFT = 32 - 17;      // packer's hash table
 
   /** Escape non-Latin-1 characters as \uXXXX (keeps JSON valid). */
   function toAscii(s) {
@@ -30,7 +31,10 @@
     // where to stop (the final unit is zero-padded).
     var out = [], chunk = [(n & 0x7fff) + 32, ((n >>> 15) & 0x7fff) + 32];
     var buf = 0, nbits = 0, width = 9, count = 0;
-    var dict = new Map();
+    // The dictionary: (prefix code, next char) -> code, as an open-addressing hash table in typed
+    // arrays (with a Map it ran nearly three times as long). Keys are stored + 1, 0 marks a free slot; at
+    // most LIMIT entries in 2^17 slots, so the probe sequences stay short.
+    var keys = new Int32Array(SLOTS), codes = new Uint16Array(SLOTS);
     var prefix = done ? 0 : s.charCodeAt(0) & 255;
     function emit(code) {
       while ((1 << width) < 256 + count) width++;
@@ -50,14 +54,14 @@
         var end = Math.min(n, i + maxChars);
         for (; i < end; i++) {
           var c = s.charCodeAt(i) & 255;
-          var key = prefix * 256 + c;
-          var code = dict.get(key);
-          if (code !== undefined) {
-            prefix = code;
+          var key = prefix * 256 + c + 1, h = Math.imul(key, -1640531535) >>> SHIFT, k;
+          while ((k = keys[h]) !== 0 && k !== key) h = (h + 1) & MASK;
+          if (k !== 0) {
+            prefix = codes[h];
           } else {
             emit(prefix);
-            if (256 + count >= LIMIT) { dict.clear(); count = 0; width = 9; }
-            else dict.set(key, 256 + count - 1);
+            if (256 + count >= LIMIT) { keys.fill(0); count = 0; width = 9; }
+            else { keys[h] = key; codes[h] = 256 + count - 1; }
             prefix = c;
           }
         }
@@ -67,7 +71,7 @@
         out.push(String.fromCharCode.apply(null, chunk));
         result = out.join('');
         done = true;
-        dict = null;
+        keys = codes = null;
         return true;
       },
       /** The compressed text ('' until step() has returned true). */

@@ -206,12 +206,15 @@
   var batchDepth = 0, batchRect = null;
   /**
    * Announce a change so renderers / caches can invalidate.
-   * Emits "mapChanged" {x0, y0, x1, y1, terrain, els} (inclusive tile rect).
+   * Emits "mapChanged" {x0, y0, x1, y1, terrain, els, look} (inclusive tile rect). look: only
+   * how things look changed (litter, a full bin, a smashed bench): where paths lead, what stands
+   * where and how high are as they were, so caches of those (G.rides' queue geometry) hold.
    */
-  M.changed = function (x0, y0, x1, y1, terrain, elements) {
+  M.changed = function (x0, y0, x1, y1, terrain, elements, look) {
     if (batchDepth > 0) {
-      if (!batchRect) batchRect = { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements };
+      if (!batchRect) batchRect = { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements, look: !!look };
       else {
+        batchRect.look = batchRect.look && !!look;
         if (x0 < batchRect.x0) batchRect.x0 = x0;
         if (y0 < batchRect.y0) batchRect.y0 = y0;
         if (x1 > batchRect.x1) batchRect.x1 = x1;
@@ -221,7 +224,7 @@
       }
       return;
     }
-    G.events.emit('mapChanged', { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements });
+    G.events.emit('mapChanged', { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements, look: !!look });
   };
   /** Run fn with change events coalesced into one bounding-rect event. */
   M.batch = function (fn) {

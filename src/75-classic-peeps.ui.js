@@ -919,6 +919,21 @@
     }
     return { w: r.w, h: r.h, ax: r.ax, ay: r.ay, draw(c) { blit(c, r); } };
   }
+  // The same bust as a sprite of the view's scale (in the atlas): a car drawn every frame blits it
+  // instead of stamping it through a canvas of its own with a save, a transform and a restore (about
+  // a hundred riders a busy frame, 1.4 ms of it at 5x throttle).
+  let riderSprites = {};
+  function riderSprite(view, look, handsUp, vd) {
+    const front = vd === 1 || vd === 2, key = (look * 2 + (handsUp ? 1 : 0)) * 2 + (front ? 1 : 0);
+    const m = riderSprites[view.k] || (riderSprites[view.k] = new Map());
+    let s = m.get(key);
+    if (!s) {
+      if (m.size > 2048) m.clear();
+      s = view.sprite('cride:' + key, () => riderHead(look, handsUp, vd));
+      m.set(key, s);
+    }
+    return s;
+  }
   function cropPair(b, big, ax, ay) {
     const { w, h, d } = b;
     let x0 = w, y0 = h, x1 = -1, y1 = -1;
@@ -945,7 +960,8 @@
     clear() { caches = {}; wholeLru.clear(); riderLru.clear(); },
   };
   G.classic.riderHead = riderHead;
+  G.classic.riderSprite = riderSprite;
 
   G.skins.register('classic', { peep: { add: peep.add, sprite: peep.sprite, draw: peep.draw } });
-  G.events.on('skinChanged', function () { caches = {}; });
+  G.events.on('skinChanged', function () { caches = {}; riderSprites = {}; });
 })();

@@ -82,7 +82,12 @@
         var look = riderLook(id), vd = dir === undefined ? 1 + ((id | 0) & 1) : (dir - p.rot) & 3;
         kind = kind === GF.WALK ? GF.WALK + (frame & 1) : kind || GF.SIT;
         var seat = kind <= GF.BUST ? ((look >> 25) & 1 ? 4 : 5) : 0;       // the kit draws from the feet up; a seated figure's hips are 5 px above them
-        if (curView) { curView.blit(c, riderSprite(curView, look, vd, kind), sx, sy + seat); return; }
+        if (curView) {
+          var rs = riderSprite(curView, look, vd, kind);
+          curView.blit(c, rs, sx, sy + seat);
+          if (!rs.img) GF.missed++;                         // (drawn by a stand-in or not at all this time)
+          return;
+        }
         c.save();
         c.translate(sx, sy + seat);
         if (kind === GF.BUST) { c.beginPath(); c.rect(-10, -22, 20, 18 - ((look >> 25) & 1)); c.clip(); }
@@ -286,6 +291,16 @@
    * anim may leave out what lies wholly outside it.
    */
   GF.strip = function () { return curView ? { a: clipA, b: clipB } : null; };
+  /** Riders whose sprite had no pixels yet when they were drawn (a counter: a picture that holds them is painted again). */
+  GF.missed = 0;
+  /** The view whose column strip is being drawn (null outside a strip). */
+  GF.stripView = function () { return curView; };
+  /** fn() with the strip's column range lifted: riders anywhere in the footprint are drawn. */
+  GF.unclipped = function (fn) {
+    var a = clipA, b = clipB;
+    clipA = -1e9; clipB = 1e9;
+    try { fn(); } finally { clipA = a; clipB = b; }
+  };
   function isFront(el, rot) {
     var fx = rot === 0 || rot === 3, fy = rot === 0 || rot === 1;
     return (el.ox || 0) === (fx ? (el.fw || 1) - 1 : 0) && (el.oy || 0) === (fy ? (el.fh || 1) - 1 : 0);
@@ -324,7 +339,11 @@
   // view, and blitting strips of it costs more than drawing them five times.
   // A canvas that is read after it was written is copied by the browser, and
   // any image source besides the sprite pages already in the frame makes the
-  // whole frame slower: +3 ms and +1 to 3 ms a frame against +1 ms for this.)
+  // whole frame slower: +3 ms and +1 to 3 ms a frame against +1 ms for this.
+  // That was the flat skin's cheap vector parts at full speed; the classic
+  // skin's moving parts, recorded once a frame, are painted into a canvas a
+  // ride and cut into the strips from there, which at 5x throttle costs
+  // less than replaying them per strip: 77-classic-rides.ui.js, layer.)
   // The L-px column range [a, b) that part `el` in tile (x, y) draws, as view.drawFootprint works it out.
   var strip = { a: 0, b: 0 };
   function stripOf(view, el, x, y) {
@@ -359,7 +378,10 @@
       ctx.translate(c.x, c.y);
       // riders are sprites of this view, and those outside this strip are not drawn at all
       curView = view; clipA = st.a - c.x - 12; clipB = st.b - c.x + 12;
-      try { g.anim(I.pen(ctx, view.rot), o, animState(ride), view.k < 0.75); } finally { ctx.restore(); curView = null; clipA = -1e9; clipB = 1e9; }
+      // (the pen leaves out what lies wholly outside the strip, margin and all: the clip would hide it)
+      var pen = I.pen(ctx, view.rot);
+      pen.cull = true; pen.xa = clipA; pen.xb = clipB;
+      try { g.anim(pen, o, animState(ride), view.k < 0.75); } finally { ctx.restore(); curView = null; clipA = -1e9; clipB = 1e9; }
     }
     if (g.front || g.fence !== false) view.drawFootprint(ctx, staticSprite(view, g, o, true), el, x, y);
     if (ride && ride.broken && isFront(el, view.rot) && RN.time % 1000 < 650) {

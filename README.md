@@ -281,6 +281,18 @@ together in 95 %, where the plan asked for at most half), and the large
 park draws 19 % slower in `flat` than the stage-1 build did (the plan
 allowed 15 %). [PROGRESS.md](PROGRESS.md) lists the rest.
 
+**Slow machines.** The game was tuned to stay playable on a laptop with
+a fifth of a fast desktop's single-core speed (an Intel N50 class
+machine), measured by slowing the main thread of Chromium five times
+(`tools/perf-lowend.mjs`, [docs/perf-lowend.md](docs/perf-lowend.md)).
+At that speed the flat look holds about 30 frames a second in a park of
+1,500 guests, with a simpler crowd that switches on by itself while
+frames are slow. The classic look meets the same target in most views
+but runs a little under it in some (rotated views of a busy park, a
+coaster design following the pointer, long sessions in a crowded park).
+There is no margin at six times slower, and the throttle does not slow
+the GPU, so a real low-end laptop may do worse; none has been tried.
+
 ## Credits
 
 - **Skyrail Park Tycoon** (云霄乐园大亨), built by Fable 5.2, is the base:

@@ -15,7 +15,7 @@
   R.registerEntityProvider('staff', function (view) {
     var st = G.state && G.state.staff, list = st && st.list;
     if (!list || !list.length) return;
-    var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = G.skins.resolve('peep', 'add');
+    var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
     for (var i = 0; i < list.length; i++) {
       var m = list[i];
       if (m.s === ST.HELD) continue;

@@ -558,7 +558,9 @@
   G.events.on('pref', function (name) {
     if (name === 'dev.fusionFlags' && grassState() !== grassOn) R.flushTerrain();
   });
-  G.events.on('grassChanged', function (r) { if (grassOn) dirtyTiles(r.x0, r.y0, r.x1, r.y1, 10); });
+  // (soft: the grass is only a look, so a cell keeps its old picture until the frame budget paints it
+  // again; at zoom 0.25 a cell holds a thousand tiles, and growing lawns change a few tiles a tick)
+  G.events.on('grassChanged', function (r) { if (grassOn) dirtyTiles(r.x0, r.y0, r.x1, r.y1, 10, true); });
   // The water part of paintTile in mask mode: the surface added, the exposed
   // faces erased (the shimmer lies on the surface only).
   function paintWaterMask(ctx, i, ax, ay, zt, zr, zb, zl, tb, nR, nB, nwE, nB2, nL, nwS) {
@@ -1021,10 +1023,12 @@
   }
   // Mark dirty the cells that show the tiles of a rectangle, their land and
   // up to `above` L-px over it (something drawn on the land, not the land).
-  function dirtyTiles(x0, y0, x1, y1, above) {
+  // soft: a painted cell is only marked stale (painted again within the
+  // frame budget, showing its old picture until then), as after a skin switch.
+  function dirtyTiles(x0, y0, x1, y1, above, soft) {
     var W = M.W, H = M.H, x, y, id;
     x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(W - 1, x1); y1 = Math.min(H - 1, y1);
-    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 800) { R.flushTerrain(); return; }
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 800) { R.flushTerrain(soft); return; }
     for (y = y0; y <= y1; y++) {
       for (x = x0; x <= x1; x++) {
         var top = tileTop(y * W + x);
@@ -1038,7 +1042,9 @@
           for (var cj = j0; cj <= j1; cj++) {
             for (var ci = i0; ci <= i1; ci++) {
               var c = ca.cells.get((ci + 2048) * 4096 + (cj + 2048));
-              if (c) c.dirty = true;
+              if (!c) continue;
+              if (!soft || !c.painted) c.dirty = true;
+              else if (!c.dirty) c.stale = true;
             }
           }
         }
@@ -1427,6 +1433,7 @@
   // whose turn draws it, the depth inside that tile, and the height that
   // decides its 4 zu band and which elements of the tile come before it.
   P._add = function (wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id) {
+    if (this.gOn) { this._gPush(wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id); return; }
     var W = M.W, x = Math.floor(sx), y = Math.floor(sy);
     if (x < 0 || y < 0 || x >= W || y >= M.H) return;
     var rot = this.rot, u, v, su, sv;
@@ -1447,7 +1454,7 @@
     // would cut what reaches over it. Draw that part again in the turn of the
     // next tile, clipped to the deck. (Floors on the ground are painted
     // before everything, so they need nothing.)
-    var fa = su - Math.floor(su), fb = sv - Math.floor(sv), r = spr ? spr.w * 0.0078 + 0.05 : 0.2;
+    var fa = su - Math.floor(su), fb = sv - Math.floor(sv), r = this.gR >= 0 ? this.gR : spr ? spr.w * 0.0078 + 0.05 : 0.2;
     if (r > 0.5) r = 0.5;
     var nearE = fa > 1 - r, nearS = fb > 1 - r;
     if (nearE || nearS) {
@@ -1474,6 +1481,226 @@
       return;
     }
   };
+
+  // ---- entity groups: the sprites of one thing (a person's legs, torso,
+  // head and held item) drawn as one composite sprite (G.sprites.compose).
+  // Between beginGroup() and endGroup() the adds of a provider are held
+  // back; at the end, if they are all sprites sorted at one position (one
+  // tile, one depth, one band: they would be drawn one right after the
+  // other), they go in as ONE entity whose sprite is their composite, made
+  // once per combination of parts and whole-pixel offsets and kept. The
+  // picture is the same: the composite holds the parts at the device pixels
+  // their own blits would hit (overlapping antialiased edges of two parts
+  // may differ by a unit of rounding). Until the composite has its pixels,
+  // or when the parts would not be drawn as a block (some culled, some not;
+  // near the edge of an elevated floor where the parts' own widths decide
+  // differently whether they are drawn again over it), they go in one by
+  // one as before.
+  var G_MAX = 8, grpTrie = {}, grpBytes = {};
+  /** Composites made of entity groups (G.render.groupStats()). */
+  var grpStat = { made: 0, resets: 0, used: 0, parts: 0 };
+  R.groupStats = function () { var b = 0; for (var k in grpBytes) b += grpBytes[k]; return { made: grpStat.made, resets: grpStat.resets, bytes: b, used: grpStat.used, parts: grpStat.parts }; };
+  /** Pixel bytes the composites of one scale may hold before they are all let go and made again. */
+  R.groupMB = 48;
+  /** false: entity groups are drawn part by part (as before composites). */
+  R.groups = true;
+  /**
+   * The art skins whose people are grouped. Measured in live frames (busy
+   * park, full crowd): in the flat skin the groups cost more than they save
+   * (render 5.8 ms a frame against 4.6 without, 31 against 26 at a 5x CPU
+   * throttle, although composites were used 40 times as often as made); in
+   * the classic skin they save a little (38.3 against 39.3 ms at 5x).
+   */
+  R.groupSkins = { classic: true };
+  var grpSkin = false;          // (R.groupSkins of the active skin, read once a frame by R.frame)
+  /** New composites a frame at most. */
+  R.groupNewMax = 24;
+  var grpFrame = -1, grpNew = 0;
+  var gSpr = [], gWx = new Float64Array(G_MAX), gWy = new Float64Array(G_MAX), gWz = new Float64Array(G_MAX), gFn = [], gData = [], gKind = [], gId = [];
+  var gSx = new Float64Array(G_MAX), gSy = new Float64Array(G_MAX), gSz = new Float64Array(G_MAX);
+  var gDx = [0, 0, 0, 0, 0, 0, 0, 0], gDy = [0, 0, 0, 0, 0, 0, 0, 0], gCx = gDx.slice(), gCy = gDx.slice(), gList = [];
+  P.gOn = false; P.gN = 0; P.gR = -1;
+
+  // ---- low detail
+  // A cheaper picture for a machine that cannot draw the full one fast
+  // enough: the crowd (guests, staff) drawn as one small figure each, the
+  // picture the zoomed-out view uses (34-peeps.ui.js lowSprite), instead of
+  // three to four sprites a person. The option 'detail' (Options, Display):
+  //   'auto'  (default) on while frames are slow: the main view's frames
+  //           come more than slowMs apart AND the renderer itself takes more
+  //           than renderMs a frame (moving averages), for armMs on end. Off
+  //           again, at the earliest holdMs after it went on, once for armMs
+  //           on end either frames come less than fastMs apart, or the full
+  //           picture would be cheap again: the renderer's cost now times
+  //           what the crowd cost it (`ratio`, measured armMs after it went
+  //           on) is under offMs, or the frame interval plus what the crowd
+  //           would add is under slowMs - 8. The off test looks at the
+  //           renderer's own cost, not only at the interval, so a display or
+  //           a browser that paces frames at 30 Hz (a 30 Hz screen, a battery
+  //           saver) does not keep it on after a slow spell ends. A machine
+  //           that draws the full picture at 30 frames a second never sees it.
+  //   'full'  never;  'low'  always.
+  G.prefs.define('detail', 'auto', function (v) { return v === 'auto' || v === 'full' || v === 'low'; });
+  var LD = R.lowDetail = {
+    /** The cheaper picture is drawn now. */
+    on: false,
+    // (slowMs 36: an average above it means frames that do not keep 30 a second; at 40, frames
+    // that came at 33 and 50 ms in turn, 20 to 30 a second, hovered round it and never armed it)
+    slowMs: 36, renderMs: 15, fastMs: 24, offMs: 11, armMs: 2000, holdMs: 10000,
+    /** Moving average of the frame interval (ms). */
+    interval: 16.7,
+    /** Times it went on and off (auto) since the start. */
+    switches: 0,
+    since: 0, cond: 0,
+    /**
+     * Renderer cost with the full crowd over the cost with the simple one
+     * (1 to 4): the cost when it went on over the cost armMs later, so that
+     * the full picture's cost can be told while the simple one is drawn.
+     */
+    ratio: 0, fullMs: 0,
+    /**
+     * Called by the frame loop once a frame with the time t and the interval
+     * dt since the last frame; drew: whether this frame drew the picture.
+     */
+    update: function (t, dt, drew) {
+      var mode = G.prefs.get('detail'), was = LD.on;
+      if (mode !== 'auto') { LD.on = mode === 'low'; LD.cond = 0; }
+      else {
+        if (dt > 0 && dt < 500) LD.interval += (dt - LD.interval) * 0.1;
+        if (!drew || !G.state || (G.ui.title && G.ui.title.visible)) { LD.cond = 0; }
+        else if (!LD.on) {
+          if (LD.interval > LD.slowMs && R.perf.frameMs > LD.renderMs) { if (!LD.cond) LD.cond = t; } else LD.cond = 0;
+          if (LD.cond && t - LD.cond >= LD.armMs) { LD.on = true; LD.since = t; LD.cond = 0; LD.switches++; LD.fullMs = R.perf.frameMs; LD.ratio = 0; }
+        } else {
+          var fm = R.perf.frameMs;
+          if (!LD.ratio && t - LD.since >= LD.armMs) LD.ratio = Math.max(1, Math.min(4, LD.fullMs / Math.max(0.1, fm)));
+          var full = fm * (LD.ratio || 4);
+          if (LD.interval < LD.fastMs || (LD.ratio && (full < LD.offMs || LD.interval + full - fm < LD.slowMs - 8))) { if (!LD.cond) LD.cond = t; } else LD.cond = 0;
+          if (LD.cond && t - LD.cond >= LD.armMs && t - LD.since >= LD.holdMs) { LD.on = false; LD.cond = 0; LD.switches++; }
+        }
+      }
+      if (LD.on !== was) G.events.emit('lowDetail', LD.on);
+    },
+  };
+  /**
+   * A person kit's add(view, look, pose, frame, dir, x, y, z, kind, id, stride)
+   * (G.skins.resolve('peep', 'add')) wrapped so that each person is one
+   * entity group. Kept per function: providers ask for it every frame.
+   */
+  // Only people who hold still are grouped: a walker's picture changes every few frames and
+  // with the fraction of a pixel he stands on. Measured, 3,000 guests at 1x: composites of whole
+  // walkers were made ten times as often as they were used (20,000 a second); of legs and
+  // torso alone (a few hundred colourings shared by the crowd) they were used, but the frame
+  // rate fell from 60 to 40 with them, with the GPU's work (the main thread's was not more).
+  // In the low detail mode (R.lowDetail) people are the flat kit's small figures in every skin.
+  var grouped = new Map(), WALK = G.peepLook ? G.peepLook.POSE.WALK : -1;
+  R.groupedAdd = function (add) {
+    var g = grouped.get(add);
+    if (!g) {
+      g = function (view, look, pose, frame, dir, x, y, z, kind, id, stride) {
+        if (LD.on && view.main && G.peepGfx) return G.peepGfx.add(view, look, pose, frame, dir, x, y, z, kind, id, stride);
+        if (pose === WALK || stride !== undefined || !grpSkin) return add(view, look, pose, frame, dir, x, y, z, kind, id, stride);
+        // (a kit that throws must not leave the group open for the rest of the frame)
+        view.beginGroup();
+        try { return add(view, look, pose, frame, dir, x, y, z, kind, id, stride); } finally { view.endGroup(); }
+      };
+      grouped.set(add, g);
+    }
+    return g;
+  };
+  P.beginGroup = function () { if (this.gN) this._gFlush(); this.gOn = true; };
+  P.endGroup = function () { this.gOn = false; if (this.gN) this._gFlush(); };
+  P._gPush = function (wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id) {
+    var n = this.gN;
+    if (n === G_MAX) { this.gOn = false; this._gFlush(); this.gOn = true; n = 0; }
+    gWx[n] = wx; gWy[n] = wy; gWz[n] = wz; gSx[n] = sx; gSy[n] = sy; gSz[n] = sz;
+    gSpr[n] = spr; gFn[n] = fn; gData[n] = data; gKind[n] = kind; gId[n] = id;
+    this.gN = n + 1;
+  };
+  // One by one, as without a group.
+  P._gEach = function (n) {
+    for (var i = 0; i < n; i++) this._add(gWx[i], gWy[i], gWz[i], gSx[i], gSy[i], gSz[i], gSpr[i], gFn[i], gData[i], gKind[i], gId[i]);
+  };
+  P._gFlush = function () {
+    var n = this.gN, i, on = this.gOn;
+    this.gN = 0; this.gOn = false;
+    if (n < 2 || !R.groups) { this._gEach(n); this.gOn = on; return; }
+    var sx = gSx[0], sy = gSy[0], sz = gSz[0], kind = gKind[0], id = gId[0];
+    for (i = 0; i < n; i++) {
+      if (!gSpr[i] || gSpr[i].lazy || gFn[i] || gSx[i] !== sx || gSy[i] !== sy || gSz[i] !== sz || gKind[i] !== kind || gId[i] !== id) break;
+    }
+    var W = M.W;
+    if (i < n || Math.floor(sx) < 0 || Math.floor(sy) < 0 || Math.floor(sx) >= W || Math.floor(sy) >= M.H) { this._gEach(n); this.gOn = on; return; }
+    // where each part is drawn (as _add computes it) and whether it is culled
+    var rot = this.rot, k = this.k, u, v, lx, ly, X0 = 0, Y0 = 0, culled = 0;
+    for (i = 0; i < n; i++) {
+      var wx = gWx[i], wy = gWy[i];
+      if (rot === 0) { u = wx; v = wy; } else if (rot === 1) { u = wy; v = -wx; } else if (rot === 2) { u = -wx; v = -wy; } else { u = -wy; v = wx; }
+      lx = (u - v) * 32; ly = (u + v) * 16 - gWz[i] * 8;
+      if (lx < this.vx0 || lx > this.vx1 || ly < this.vy0 || ly > this.vy1) culled++;
+      // (the entity pool holds positions as float32: round what runOp will round)
+      var X = Math.round(Math.fround(lx) * k), Y = Math.round(Math.fround(ly) * k);
+      if (i === 0) { X0 = X; Y0 = Y; }
+      gDx[i] = X - X0; gDy[i] = Y - Y0;
+    }
+    if (culled === n) { this.gOn = on; return; }
+    if (culled) { this._gEach(n); this.gOn = on; return; }
+    var su, sv;
+    if (rot === 0) { su = sx; sv = sy; } else if (rot === 1) { su = sy; sv = -sx; } else if (rot === 2) { su = -sx; sv = -sy; } else { su = -sy; sv = sx; }
+    // The order the parts would be drawn in: _link puts an entity after those whose (float32)
+    // key is not above its own, so when the key rounds UP to float32 every part of the group
+    // goes before the one added just before it and the group is drawn last part first.
+    var key = Math.floor(sz * 0.25 + 0.01) * 1024 + su + sv, rev = Math.fround(key) > key;
+    // the floor strips: every part has to decide the same way
+    var r0 = -1;
+    if (floorDrawers) {
+      var fa = su - Math.floor(su), fb = sv - Math.floor(sv), e0 = 0;
+      for (i = 0; i < n; i++) {
+        var r = gSpr[i].w * 0.0078 + 0.05;
+        if (r > 0.5) r = 0.5;
+        var e = (fa > 1 - r ? 1 : 0) | (fb > 1 - r ? 2 : 0);
+        if (i === 0) { e0 = e; r0 = r; } else if (e !== e0) { this._gEach(n); this.gOn = on; return; }
+      }
+    }
+    // the composite of these parts, in drawing order, at these offsets from the first one drawn
+    var root = grpTrie[k] || (grpTrie[k] = new Map()), node = null, map = root, f = rev ? n - 1 : 0, ck;
+    for (i = 0; i < n; i++) {
+      var a = rev ? n - 1 - i : i, dx = gDx[a] - gDx[f], dy = gDy[a] - gDy[f];
+      gList[i] = gSpr[a]; gCx[i] = dx; gCy[i] = dy;
+      if (dx < -500 || dx > 500 || dy < -500 || dy > 500) { this._gEach(n); this.gOn = on; return; }
+      ck = SPR.cid(gSpr[a]) * 1048576 + (dx + 512) * 1024 + (dy + 512);
+      node = map.get(ck);
+      if (!node) { node = { m: null, c: null }; map.set(ck, node); }
+      if (i < n - 1) map = node.m || (node.m = new Map());
+    }
+    var comp = node.c;
+    if (!comp) {
+      // (a bounded number of new composites a frame: the others wait, drawn part by part)
+      if (grpFrame !== SPR.frame) { grpFrame = SPR.frame; grpNew = 0; }
+      if (grpNew >= R.groupNewMax) { grpStat.parts++; this._gEach(n); this.gOn = on; return; }
+      grpNew++;
+      gList.length = n;
+      comp = node.c = SPR.compose(gList, gCx, gCy, k);
+      grpStat.made++;
+      grpBytes[k] = (grpBytes[k] || 0) + comp.sw * comp.sh * 4;
+      if (grpBytes[k] > R.groupMB * 1048576) { grpTrie[k] = null; grpBytes[k] = 0; grpStat.resets++; }
+    }
+    // (the parts stay warm, so that they are at hand for the next composite and the fallback)
+    if (!(SPR.frame & 63)) for (i = 0; i < n; i++) gSpr[i].used = SPR.frame;
+    var ready = comp.img;
+    if (!ready) {
+      // the parts need pixels first: made at once they would cost the copies the budget avoids
+      for (i = 0; i < n; i++) if (!gSpr[i].img) break;
+      ready = i === n && SPR.ready(comp);
+    }
+    if (!ready) { grpStat.parts++; this._gEach(n); this.gOn = on; return; }
+    grpStat.used++;
+    this.gR = r0;
+    this._add(gWx[f], gWy[f], gWz[f], sx, sy, sz, comp, null, null, kind, id);
+    this.gR = -1;
+    this.gOn = on;
+  };
+
   /**
    * Push a sprite entity for this frame (call from an entity provider).
    * @param {object} spr  sprite from view.sprite(...)
@@ -1862,6 +2089,8 @@
       if (opt.hide[providers[p].category]) continue;
       this.curAlpha = opt.seeThrough[providers[p].category] ? 0.35 : 1;
       try { providers[p].fn(this); } catch (e) { G.reportError(e, 'provider:' + providers[p].id); }
+      // (a provider that opened a group and threw: what it held back is its own, and not the next provider's)
+      if (this.gOn || this.gN) { this.gOn = false; this.gN = 0; }
     }
     this.curAlpha = 1;
     stats.ents += this.eN;
@@ -2258,7 +2487,14 @@
     return vl;
   }
 
-  var pickCv = null, pickCtx = null;
+  // Each candidate is drawn alone into a pixel of its own: candidate j of a batch into column j of a
+  // PICK_N x 1 canvas (clipped to that column, shifted by j whole device pixels, so its coverage is
+  // what it would be alone), and the batch is read back at once. A read costs about 0.2 ms however
+  // little it reads (more on a slow machine) and a pick looked at 100 to 400 candidates, one read
+  // each: 25 to 90 ms per hover on the dev machine.
+  var pickCv = null, pickCtx = null, PICK_N = 64;
+  var pkKind = new Int32Array(PICK_N), pkArg = new Array(PICK_N), pkTarget = new Array(PICK_N), pkX = new Int32Array(PICK_N), pkY = new Int32Array(PICK_N);
+  var pkAx = new Float64Array(PICK_N), pkCy = new Float64Array(PICK_N), pkMask = new Array(PICK_N);
   /**
    * Topmost thing under a canvas position (CSS px): an entity, an element or
    * the terrain. Uses the entity buckets of the last drawn frame, and sees
@@ -2273,18 +2509,45 @@
     var tile = this.screenToTile(px, py);
     if (!M.W) return null;
     if (!pickCtx) {
-      pickCv = X.makeCanvas(1, 1);
+      pickCv = X.makeCanvas(PICK_N, 1);
       pickCtx = pickCv.getContext('2d', { willReadFrequently: true });
     }
-    var k = this.k, rot = this.rot, W = M.W, H = M.H, opt = R.opt;
+    var k = this.k, rot = this.rot, W = M.W, H = M.H, opt = R.opt, view = this;
     var pxd = Math.floor(px * this.dpr), pyd = Math.floor(py * this.dpr);
     var lx = (pxd - this.ox) / k, ly = (pyd - this.oy) / k;
     var rg = mapRange(rot);
     var cmin = Math.max(rg.c0, Math.floor(lx / 32) - 3), cmax = Math.min(rg.c1, Math.ceil(lx / 32) + 3);
     var dmin = Math.max(rg.d0, Math.floor((ly - 48) / 16) - 1), dmax = Math.min(rg.d1, Math.ceil((ly + (M.maxTop + 8) * 8) / 16));
     if (tile) dmin = Math.max(dmin, R.tileDepth(tile.x, tile.y, rot) - 1);
-    var els = M.els, stamp = this.stamp, ctx = pickCtx;
+    var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0;
     var cl = opt.underground ? null : cliffInfo(rot), lists = cl && cl.count ? cl.lists : null;
+    // Draw the batch, each candidate in its own column; the first (topmost) one that covers its pixel wins.
+    function test() {
+      var j, n = nB;
+      nB = 0;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, PICK_N, 1);
+      for (j = 0; j < n; j++) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.beginPath();
+        ctx.rect(j, 0, 1, 1);
+        ctx.clip();
+        ctx.globalAlpha = 1;
+        ctx.setTransform(k, 0, 0, k, view.ox - pxd + j, view.oy - pyd);
+        opK[0] = pkKind[j]; opA[0] = pkArg[j];
+        var mask = pkMask[j], clipped = mask && opMasked(view, mask, 0, pkAx[j], pkCy[j]);
+        if (clipped) for (var m = 0; m < mask.paths.length; m++) ctx.clip(mask.paths[m]);
+        floorPass = 1;
+        try { runOp(view, ctx, 0, pkX[j], pkY[j], pkAx[j], pkCy[j], M.base[pkY[j] * W + pkX[j]], opt); } finally { floorPass = 0; }
+        ctx.restore();
+      }
+      var d = ctx.getImageData(0, 0, n, 1).data, hit = null;
+      for (j = 0; j < n; j++) if (d[j * 4 + 3] > 40) { hit = pkTarget[j]; break; }
+      for (j = 0; j < n; j++) { pkArg[j] = null; pkTarget[j] = null; pkMask[j] = null; }
+      return hit;
+    }
     // Reverse of the drawing order: the tile pass back to front, then the floor pass.
     for (var pass = 0; pass < (floorDrawers ? 2 : 1); pass++) {
       for (var d = dmax; d >= dmin; d--) {
@@ -2306,7 +2569,7 @@
           if (!opN) continue;
           var ax = (tu - tv) * 32, cy = d * 16 + 16, nOps = opN;
           var mask = lists ? (lists[i] !== undefined ? lists[i] : buildMask(cl, rot, x, y)) : null;
-          // copy: the op arrays are reused for the single-op replays below
+          // copy: the op arrays are reused for the single-op replays of test()
           var kinds = opK.slice(0, nOps), args = opA.slice(0, nOps);
           for (var q = nOps - 1; q >= 0; q--) {
             var kind = kinds[q], a = args[q], target, dr;
@@ -2319,25 +2582,13 @@
               target = { type: 'element', el: a, x: x, y: y, tile: tile };
             }
             if (o.filter && !o.filter(target)) continue;
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.globalAlpha = 1;
-            ctx.clearRect(0, 0, 1, 1);
-            ctx.setTransform(k, 0, 0, k, this.ox - pxd, this.oy - pyd);
-            opK[0] = kind; opA[0] = a;
-            var clipped = mask && opMasked(this, mask, 0, ax, cy);
-            if (clipped) {
-              ctx.save();
-              for (var n = 0; n < mask.paths.length; n++) ctx.clip(mask.paths[n]);
-            }
-            floorPass = 1;
-            runOp(this, ctx, 0, x, y, ax, cy, M.base[i], opt);
-            floorPass = 0;
-            if (clipped) ctx.restore();
-            if (ctx.getImageData(0, 0, 1, 1).data[3] > 40) return target;
+            pkKind[nB] = kind; pkArg[nB] = a; pkTarget[nB] = target; pkX[nB] = x; pkY[nB] = y; pkAx[nB] = ax; pkCy[nB] = cy; pkMask[nB] = mask;
+            if (++nB === PICK_N) { var hit = test(); if (hit) return hit; }
           }
         }
       }
     }
+    if (nB) { var last = test(); if (last) return last; }
     return tile ? { type: 'tile', tile: tile } : null;
   };
 
@@ -2411,6 +2662,7 @@
     var now = G.platform.now(), st = R.stats;
     R.time = now;
     R.simTime = G.state ? G.state.clock.tick + (G.sim.speed ? G.sim.alpha : 0) : 0;
+    grpSkin = !!R.groupSkins[G.skins.id()];
     st.tiles = st.els = st.ents = st.cells = st.clips = st.pages = 0;
     lastPage = null;
     var built0 = SPR.built, cells0 = st.cellsRendered;

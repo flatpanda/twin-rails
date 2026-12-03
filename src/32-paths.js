@@ -602,7 +602,8 @@
     var el = at(x, y, z);
     return el && el.item === id ? el : null;
   }
-  function repaint(x, y) { M.changed(x, y, x, y, false, true); }
+  /** The path element here looks different (litter, a bin's fill, a smashed or mended item): nothing else changed. */
+  function repaint(x, y) { M.changed(x, y, x, y, false, true, true); }
   /** Item id on the path at (x, y, z), or null. */
   P.itemAt = function (x, y, z) { var el = at(x, y, z); return el && el.item ? el.item : null; };
   /** Free seats (0..2) of the bench here; 0 when there is none or it is broken. */

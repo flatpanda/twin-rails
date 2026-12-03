@@ -180,16 +180,21 @@ export default async (page, api) => {
   // No column can stand under rails that run over other track: a bent stands astride the track below, on
   // every other tile. (Once such track had no supports at all: over a half loop, in a helix.)
   await newGame(STUB);
-  const bents = await js(`(function () { var T = G.track, R = G.rides, out = { n: [], lone: [] }, z = G.map.maxZ(30, 30) + 6;
-      var r = T.start({ type: 'loopCoaster', x: 30, y: 30, z: z, dir: 1, piece: 's00' }, { free: true });
+  const bents = await js(`(function () { var T = G.track, R = G.rides, out = { n: [], warm: [], lone: [] }, z = G.map.maxZ(30, 30) + 6;
+      var r = T.start({ type: 'loopCoaster', x: 30, y: 30, z: z, dir: 1, piece: 's00' }, { free: true }), rot;
       ['s00', 's00', 's00', 'hlu', 's00', 's00', 's00', 's00'].forEach(function (p) { var a = T.add({ id: r.id, piece: p }, { free: true }); if (!a.ok) throw new Error(p + ' ' + a.err); });
       var q = T.start({ type: 'loopCoaster', x: 52, y: 56, z: z, dir: 1, piece: 's00' }, { free: true });
       ['s00', 's00'].forEach(function (p) { var a = T.add({ id: q.id, piece: p }, { free: true }); if (!a.ok) throw new Error(p + ' ' + a.err); });
       function count(x, y, zz) { G.debug.cam(x, y, zz); var c = R.trackUi.count, n0 = c.bent; G.render.main.draw(); return c.bent - n0; }
-      for (var rot = 0; rot < 4; rot++) { G.debug.rot(rot); out.n.push(count(33, 30.5, z + 8)); out.lone.push(count(53, 56.5, z)); }
+      for (var rot = 0; rot < 4; rot++) { G.debug.rot(rot); out.n.push(count(33, 30.5, z + 8)); out.warm.push(count(33, 30.5, z + 8)); out.lone.push(count(53, 56.5, z)); }
+      // (the classic skin draws supports from sprites: every draw of one counts its posts again)
+      var skin = G.skins.id(); out.cl = []; G.skins.set('classic', { keep: true });
+      for (rot = 0; rot < 4; rot++) { G.debug.rot(rot); out.cl.push(count(33, 30.5, z + 8) + '/' + count(33, 30.5, z + 8)); }
+      G.skins.set(skin, { keep: true });
       G.debug.rot(0); G.debug.cam(33, 30.5, z + 8); return out; })()`);
-  check(bents.n.every((n) => n >= 6 && n === bents.n[0]) && bents.lone.every((n) => n === 0),
-    `track over a half loop stands on bents astride the track below in every rotation (${bents.n.join(' ')} posts; none under track with nothing below: ${bents.lone.join(' ')})`);
+  check(bents.n.every((n, i) => n >= 6 && n === bents.n[0] && bents.warm[i] === n) && bents.lone.every((n) => n === 0) &&
+    bents.cl.every((c) => c === bents.cl[0] && +c.split('/')[0] >= 6 && c.split('/')[0] === c.split('/')[1]),
+    `track over a half loop stands on bents astride the track below in every rotation, cold and warm (${bents.n.join(' ')} / ${bents.warm.join(' ')} posts; classic cold/warm ${bents.cl.join(' ')}; none under track with nothing below: ${bents.lone.join(' ')})`);
   await api.frames(2);
   await shot('bents');
 

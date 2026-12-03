@@ -118,6 +118,16 @@
     white: '#f4f1e8', cream: '#efe2c0', bulb: '#fff3a0', bulbOff: '#b8a870', red: '#d63a2e',
     paving: '#c9b894', hedgeFloor: '#c6ae80', smoke: '#6c6c70',
   };
+  // the material textures of the classic core, and the material of a known colour
+  const TX = C.tex || null;
+  const MATOF = {
+    [PAL.concrete]: 'speck', [PAL.stone]: 'speck', [PAL.paving]: 'paving', [PAL.hedgeFloor]: 'gravel',
+    [PAL.wood]: 'plank', [PAL.woodDark]: 'plank', [PAL.glass]: 'glass', [PAL.metal]: 'metal', [PAL.steel]: 'metal',
+    '#7aa050': 'grass', '#3f4a38': 'grass',
+  };
+  // (a face with no material of its own is painted: grain; roofs, hulls,
+  // domes and windows name theirs, o.mat)
+  const PLANK = { mat: 'plank' }, SHINGLE = { mat: 'shingle' };
   // rounds / swings of a run: the fused run's own count (A read its ride option)
   const optVal = (r, key, dflt) => Math.max(1, Math.round(r.cycles || dflt));
   function runS(p, a) {
@@ -186,6 +196,7 @@
       }
       ctx.closePath();
       bbAdd(x0, y0, x1, y1);
+      this.pa = (x1 - x0) * (y1 - y0);
     },
     // Polygon lit by its own normal (Newell). o: {cull, flat, k, stroke, lw, alpha, n:[na,nb,nh]}
     face(p, col, o) {
@@ -210,7 +221,7 @@
       const ctx = this.ctx;
       const al = o && o.alpha != null ? o.alpha : 1;
       if (al !== 1) ctx.globalAlpha *= al;
-      ctx.fillStyle = shd(col, f); ctx.fill();
+      this.fillN(col, f, o && o.mat, nx, ny, nz);
       if (o && o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = Math.max(0.5, (o.lw || 1) * this.zoom); ctx.stroke(); }
       if (al !== 1) ctx.globalAlpha /= al;
       return true;
@@ -220,8 +231,61 @@
       if (this.off) return;
       this.path(p);
       const ctx = this.ctx;
-      if (col) { ctx.fillStyle = col; ctx.fill(); }
+      if (col) {
+        if (!TX || typeof col !== 'string' || col[0] !== '#') { ctx.fillStyle = col; ctx.fill(); } else {
+          let nx = 0, ny = 0, nz = 0;
+          for (let i = 0, n = p.length; i < n; i += 3) {
+            const j = (i + 3) % n;
+            nx += (p[i + 1] - p[j + 1]) * (p[i + 2] + p[j + 2]); ny += (p[i + 2] - p[j + 2]) * (p[i] + p[j]); nz += (p[i] - p[j]) * (p[i + 1] + p[j + 1]);
+          }
+          this.fillN(col, 1, null, nx, ny, nz);
+        }
+      }
       if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, (lw || 1) * this.zoom); ctx.stroke(); }
+    },
+    // Fill the current path with colour col shaded by f, in a material of
+    // G.classic.tex: o.mat, else G.mat, else the material of a known colour
+    // (MATOF), else grain; 'none' plain. kind: 2 level (planks lie as a
+    // deck there), 1 pitched, 0 upright; (hx, hy): the face's level
+    // direction on screen (rows of planks or shingles follow it). The plain
+    // fill, then the material's overlay (G.classic.tex.overlays: one
+    // pattern per material, slope and scale, whatever the colour) over the
+    // same path: in the static layers (cached sprites), in the static parts
+    // drawn again over a moving one, and on the moving parts themselves at
+    // the closest zooms (lod 2; below that a moving part is plain).
+    fillM(col, f, mat, kind, hx, hy) {
+      const ctx = this.ctx;
+      ctx.fillStyle = shd(col, f); ctx.fill();
+      if (!this.ov || (this.pass === ANIM && this.small())) return;
+      mat = mat || this.mat || MATOF[col] || 'grain';
+      if (mat === 'none') return;
+      if (kind === 2 && mat === 'plank') mat = 'deck';
+      const pt = this.ov.get(mat, TX.SLOPED[mat] ? (kind === 2 ? TX.slopeOf(this.ax, this.ay) : TX.slopeOf(hx, hy)) : 0);
+      if (pt) { ctx.fillStyle = pt; ctx.fill(); }
+    },
+    // the same for a face of normal (nx, ny, nz) in the local frame
+    fillN(col, f, mat, nx, ny, nz) {
+      const c = nz * nz / (nx * nx + ny * ny + nz * nz || 1);
+      this.fillM(col, f, mat, c > 0.92 ? 2 : c > 0.08 ? 1 : 0, -ny * this.ax + nx * this.bx, -ny * this.ay + nx * this.by);
+    },
+    // In the per-frame layer: no overlay below lod 2 (zoom 0.5 and out),
+    // nor on a face smaller than AREA_MIN device px (the bounding box of
+    // the path just built), where a few texels would show for the cost of
+    // a second fill; the cached layers texture everything.
+    small() { return this.lod < 2 || this.pa * this.ds * this.ds < AREA_MIN; },
+    // a material overlay alone over the path just filled (a gradient)
+    tx(mat, col, kind, hx, hy) {
+      if (!this.ov || (this.pass === ANIM && this.small())) return;
+      mat = mat || this.mat || MATOF[col] || 'grain';
+      if (mat === 'none') return;
+      const pt = this.ov.get(mat, TX.SLOPED[mat] ? TX.slopeOf(hx, hy) : 0);
+      if (pt) { this.ctx.fillStyle = pt; this.ctx.fill(); }
+    },
+    // a shade dither (G.classic.tex shade1, shade2, lit1) over the path just built
+    shadeOver(mat) {
+      if (!this.ov || (this.cur && this.lod < 2)) return;
+      const pt = this.ov.get(mat, 0);
+      if (pt) { this.ctx.fillStyle = pt; this.ctx.fill(); }
     },
     // local axis-aligned box: top + the two viewer-facing sides. o {top:false, topColor, k, stroke}
     box(a0, b0, h0, a1, b1, h1, col, o) {
@@ -233,16 +297,20 @@
       const ctx = this.ctx, st = o && o.stroke, al = o && o.alpha != null ? o.alpha : 1;
       if (al !== 1) ctx.globalAlpha *= al;
       if (h1 > h0) {
+        const m = o && o.mat;
+        // (timber narrower than half its height, a post: the grain runs up it)
+        const wood = (m || this.mat || MATOF[col]) === 'plank', up = (h1 - h0) * this.vs * 0.5;
         this.path([aF, b0, h0, aF, b1, h0, aF, b1, h1, aF, b0, h1]);
-        ctx.fillStyle = shd(col, this.lit(sa, 0, 0) * k); ctx.fill();
+        this.fillM(col, this.lit(sa, 0, 0) * k, wood && (b1 - b0) * this.sb < up ? 'vgrain' : m, 0, this.bx, this.by);
         if (st) { ctx.strokeStyle = st; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
         this.path([a0, bF, h0, a1, bF, h0, a1, bF, h1, a0, bF, h1]);
-        ctx.fillStyle = shd(col, this.lit(0, sb, 0) * k); ctx.fill();
+        this.fillM(col, this.lit(0, sb, 0) * k, wood && (a1 - a0) * this.sa < up ? 'vgrain' : m, 0, this.ax, this.ay);
         if (st) ctx.stroke();
       }
       if (!o || o.top !== false) {
         this.path([a0, b0, h1, a1, b0, h1, a1, b1, h1, a0, b1, h1]);
-        ctx.fillStyle = o && o.topColor ? o.topColor : shd(col, k); ctx.fill();
+        if (o && o.topColor) this.fillM(o.topColor, 1, o.topMat || o.mat, 2);
+        else this.fillM(col, k, o && o.mat, 2);
         if (st) { ctx.strokeStyle = st; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
       }
       if (al !== 1) ctx.globalAlpha /= al;
@@ -260,10 +328,10 @@
       if (h1 > h0) {
         if (o && o.flat) ctx.fillStyle = shd(col, 0.9 * k);
         else {
+          // A's stepped ramp across the drum: hard bands of shade (the
+          // material's dither, laid over below, breaks their edges up)
           const mr = Math.max(rx, rx1, 0.5);
-          const gr = ctx.createLinearGradient(x - mr, 0, x + mr, 0);
-          gr.addColorStop(0, shd(col, 0.95 * k)); gr.addColorStop(0.3, shd(col, 1.05 * k)); gr.addColorStop(1, shd(col, 0.6 * k));
-          ctx.fillStyle = gr;
+          ctx.fillStyle = cylRamp(ctx, x - mr, x + mr, col, k);
         }
         ctx.beginPath();
         ctx.moveTo(x - rx1, y1); ctx.lineTo(x - rx, y0);
@@ -271,23 +339,28 @@
         ctx.lineTo(x + rx1, y1);
         if (rx1 > 0) ctx.ellipse(x, y1, rx1, ry1, 0, 0, Math.PI, true);
         ctx.closePath(); ctx.fill();
+        this.pa = 2 * Math.max(rx, rx1) * (y0 - y1 + ry + ry1);
+        this.tx(o && o.mat, col, 0, 1, 0);
         if (o && o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
       }
       if (rx1 > 0 && (!o || o.top !== false)) {
         ctx.beginPath(); ctx.ellipse(x, y1, rx1, ry1, 0, 0, TAU);
-        ctx.fillStyle = o && o.topColor ? o.topColor : shd(col, 1.08 * k); ctx.fill();
+        this.pa = 4 * rx1 * ry1;
+        if (o && o.topColor) this.fillM(o.topColor, 1, o.topMat || o.mat, 2);
+        else this.fillM(col, 1.08 * k, o && o.mat, 2);
       }
       if (al !== 1) ctx.globalAlpha /= al;
       const mr = Math.max(rx, rx1);
       bbAdd(x - mr, y1 - ry1, x + mr, y0 + ry);
     },
     // flat horizontal disc
-    disc(a, b, h, r, col, stroke, lw) {
+    disc(a, b, h, r, col, stroke, lw, mat) {
       if (this.off) return;
       const ctx = this.ctx, x = this.sx(a, b), y = this.sy(a, b, h), kk = 0.25 * SQ2 * this.rs;
       const rx = r * kk * this.hw, ry = r * kk * this.hh;
       ctx.beginPath(); ctx.ellipse(x, y, Math.max(rx, 0.1), Math.max(ry, 0.1), 0, 0, TAU);
-      if (col) { ctx.fillStyle = col; ctx.fill(); }
+      this.pa = 4 * rx * ry;
+      if (col) { if (rx > 2 && typeof col === 'string' && col[0] === '#') this.fillM(col, 1, mat, 2); else { ctx.fillStyle = col; ctx.fill(); } }
       if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, (lw || 1) * this.zoom); ctx.stroke(); }
       bbAdd(x - rx, y - ry, x + rx, y + ry);
     },
@@ -318,6 +391,15 @@
     beam(a0, b0, h0, a1, b1, h1, col, w) {
       this.line(a0, b0, h0, a1, b1, h1, shd(col, 0.55), w + 1.2);
       this.line(a0, b0, h0, a1, b1, h1, col, w);
+      // (a static tube's lit rim: a light line along its upper side, in the cached layers only)
+      if (this.off || this.cur || this.pass === ANIM || w < 1.8 || this.lod < 1) return;
+      const ctx = this.ctx, x0 = this.sx(a0, b0), y0 = this.sy(a0, b0, h0), x1 = this.sx(a1, b1), y1 = this.sy(a1, b1, h1);
+      let nx = y0 - y1, ny = x1 - x0;
+      const l = Math.hypot(nx, ny) || 1, o = w * this.zoom * 0.25;
+      nx /= l; ny /= l;
+      if (ny > 0) { nx = -nx; ny = -ny; }
+      ctx.beginPath(); ctx.moveTo(x0 + nx * o, y0 + ny * o); ctx.lineTo(x1 + nx * o, y1 + ny * o);
+      ctx.strokeStyle = shd(col, 1.3); ctx.lineWidth = Math.max(0.5, w * this.zoom * 0.28); ctx.stroke();
     },
     // batched segments: beginSeg(); seg(...)...; endSeg(col, w)
     beginSeg() { if (this.off) return; this.ctx.beginPath(); },
@@ -367,7 +449,7 @@
         ];
         const fc = cols ? cols[['px', 'nx', 'py', 'ny', 'pz', 'nz'][f]] || col : col;
         this.path(p);
-        this.ctx.fillStyle = shd(fc, this.lit(na, nb, nh) * ((o && o.k) || 1)); this.ctx.fill();
+        this.fillN(fc, this.lit(na, nb, nh) * ((o && o.k) || 1), o && o.mat, na, nb, nh);
         if (o && o.stroke) { this.ctx.strokeStyle = o.stroke; this.ctx.lineWidth = Math.max(0.5, this.zoom * 0.6); this.ctx.stroke(); }
       }
     },
@@ -417,6 +499,27 @@
       ctx.restore();
     },
   };
+  // the bands of a drum's stepped ramp: edges across it (0..1) and shades
+  // (device px of the bounding box below which a per-frame face takes no overlay)
+  const AREA_MIN = 2000;
+  const CYL_X = [0, 0.1, 0.36, 0.56, 0.74, 0.88, 1], CYL_F = [0.93, 1.05, 0.95, 0.84, 0.73, 0.63], CYL_N = CYL_F.length;
+  // The ramp of a drum from x0 to x1: one gradient object per ramp, kept (a gradient depends on its
+  // numbers only, not on the context that made it), so a drum drawn again in the next frame reuses
+  // it and the record of a ride that did not move is the same as the last one (animOnce).
+  const RAMPS = new Map();
+  function cylRamp(ctx, x0, x1, col, k) {
+    const key = col + '|' + k + '|' + x0 + '|' + x1;
+    let gr = RAMPS.get(key);
+    if (gr) return gr;
+    if (RAMPS.size > 3000) RAMPS.clear();
+    gr = ctx.createLinearGradient(x0, 0, x1, 0);
+    for (let i = 0; i < CYL_N; i++) {
+      const c = shd(col, CYL_F[i] * k);
+      gr.addColorStop(CYL_X[i], c); gr.addColorStop(CYL_X[i + 1], c);
+    }
+    RAMPS.set(key, gr);
+    return gr;
+  }
   const FONT = 'Verdana, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
 
   // ---------------------------------------------------------- pen adapter
@@ -426,7 +529,7 @@
   // size), vs = zu per metre of height; pass = the layer being drawn.
   Object.assign(G, {
     pen: null, rot: 0, sa: 1, sb: 1, vs: 1, rs: 1,
-    pass: ALL, cur: 0, seen: false, off: false, occD: Infinity, ids: null,
+    pass: ALL, cur: 0, seen: false, off: false, occD: Infinity, ids: null, ds: 1, mat: null, ov: null, pa: 0,
     set(p, fx, fy, sa, sb, vs, pass) {
       const rot = p.rot;
       this.pen = p; this.ctx = p.ctx; this.rot = rot; this.zoom = 1; this.hw = 32; this.hh = 16;
@@ -441,6 +544,7 @@
       // detail by the zoom the picture is drawn at (A: zoom >= 1 all, >= 0.5 some)
       const m = this.ctx.getTransform ? this.ctx.getTransform() : null, k = m ? Math.hypot(m.a, m.b) / dpr() : 1;
       this.lod = k >= 0.99 ? 2 : k >= 0.49 ? 1 : 0;
+      this.ds = m ? Math.hypot(m.a, m.b) || 1 : 1; this.mat = null; this.ov = TX ? TX.overlays(this.ds) : null;
       this.items.length = 0; this.pass = pass; this.cur = 0; this.seen = false; this.occD = Infinity; this.ids = null;
       this.upd();
       return this;
@@ -454,17 +558,57 @@
   });
 
   // Adapted from Lift Hill Tycoon (MIT), src/14_rideart.js:536-1936
-  function cone(G, a, b, r, h0, h1, n, c0, c1, rot, rTop) {
+  // (every cone here is a canopy or a tent: canvas by default, on a moving
+  // canopy too; mat: another material, o.mat of G.face)
+  function cone(G, a, b, r, h0, h1, n, c0, c1, rot, rTop, mat) {
     rTop = rTop || 0;
+    const o = mat === 'canvas' || !mat ? CANVAS : { cull: true, mat };
+    // fabric: per panel, a lit band by its leading rib and a dithered shadow
+    // deepening toward the trailing one (the cloth sags between the ribs),
+    // and a seam along every rib; all panels' bands in one fill per shade
+    const fab = o === CANVAS && G.ov && G.lod >= (G.cur ? 2 : 1);
+    const L = fab ? [[], [], []] : null;
+    let seams = 0;
     for (let i = 0; i < n; i++) {
       const t0 = rot + i * TAU / n, t1 = rot + (i + 1) * TAU / n;
       const c = Math.cos(t0), s = Math.sin(t0), c2 = Math.cos(t1), s2 = Math.sin(t1);
       const p = rTop > 0
         ? [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * rTop, b + s2 * rTop, h1, a + c * rTop, b + s * rTop, h1]
         : [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a, b, h1];
-      G.face(p, i & 1 ? c1 : c0, { cull: true });
+      if (!G.face(p, i & 1 ? c1 : c0, o) || !fab) continue;
+      // a strip of the panel between the fractions u0 and u1 of its width
+      const strip = (u0, u1) => {
+        const q = (u, top) => {
+          const x = c + (c2 - c) * u, y = s + (s2 - s) * u, rr = top ? rTop : r;
+          return [a + x * rr, b + y * rr, top ? h1 : h0];
+        };
+        const A = q(u0, false), B = q(u1, false), C2 = q(u1, true), D = q(u0, true);
+        return [A[0], A[1], A[2], B[0], B[1], B[2], C2[0], C2[1], C2[2], D[0], D[1], D[2]];
+      };
+      L[0].push(strip(0, 0.2)); L[1].push(strip(0.58, 0.84)); L[2].push(strip(0.84, 1));
+      if (!seams) G.beginSeg();
+      seams++;
+      G.seg(a + c * r, b + s * r, h0, a + c * rTop, b + s * rTop, h1);
+    }
+    if (!seams) return;
+    subPaths(G, L[0]); G.shadeOver('lit1');
+    subPaths(G, L[1]); G.shadeOver('shade1');
+    subPaths(G, L[2]); G.shadeOver('shade2');
+    G.endSeg('rgba(40,20,10,0.35)', 0.6);
+  }
+  // several closed polygons (flat lists of local points) as one path
+  function subPaths(G, list) {
+    const ctx = G.ctx;
+    ctx.beginPath();
+    for (const p of list) {
+      for (let i = 0; i < p.length; i += 3) {
+        const x = G.sx(p[i], p[i + 1]), y = G.sy(p[i], p[i + 1], p[i + 2]);
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      }
+      ctx.closePath();
     }
   }
+  const CANVAS = { cull: true, mat: 'canvas' }, CANVAS_2 = { mat: 'canvas' }, SHINGLE_C = { cull: true, mat: 'shingle' }, CULL = { cull: true };
   // Striped vertical band around a cylinder (only the visible half)
   function band(G, a, b, r, h0, h1, n, c0, c1, rot, o) {
     for (let i = 0; i < n; i++) {
@@ -477,7 +621,10 @@
     }
   }
   // scalloped valance below a rim (visible half)
-  function valance(G, a, b, r, h0, drop, n, c0, c1, rot) {
+  // (fabric: the canopy's shadow dithered under the rim, a lit hem along the scallops)
+  function valance(G, a, b, r, h0, drop, n, c0, c1, rot, mat) {
+    const fab = (!mat || mat === 'canvas') && G.ov && G.lod >= (G.cur ? 2 : 1), under = fab ? [] : null;
+    let hem = 0;
     for (let i = 0; i < n; i++) {
       const t0 = rot + i * TAU / n, t1 = rot + (i + 1) * TAU / n, tm = (t0 + t1) / 2;
       const nc = Math.cos(tm), ns = Math.sin(tm);
@@ -485,8 +632,60 @@
       const c = Math.cos(t0), s = Math.sin(t0), c2 = Math.cos(t1), s2 = Math.sin(t1);
       const p = [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * r, b + s2 * r, h0 - drop * 0.55,
         a + nc * r, b + ns * r, h0 - drop, a + c * r, b + s * r, h0 - drop * 0.55];
-      G.face(p, i & 1 ? c1 : c0, { n: [nc, ns, 0] });
+      if (!G.face(p, i & 1 ? c1 : c0, { n: [nc, ns, 0], mat: mat || 'canvas' }) || !fab) continue;
+      const hu = h0 - drop * 0.22;
+      under.push([a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * r, b + s2 * r, hu, a + c * r, b + s * r, hu]);
+      if (!hem) G.beginSeg();
+      hem++;
+      const e = drop * 0.1;
+      G.seg(a + c * r, b + s * r, h0 - drop * 0.55 + e, a + nc * r, b + ns * r, h0 - drop + e);
+      G.seg(a + nc * r, b + ns * r, h0 - drop + e, a + c2 * r, b + s2 * r, h0 - drop * 0.55 + e);
     }
+    if (!hem) return;
+    subPaths(G, under); G.shadeOver('shade2');
+    G.endSeg('rgba(255,250,235,0.55)', 0.6);
+  }
+  // A turning canopy (cones, valance, a striped band: fabric with its
+  // seams and shading) is a picture of its own per step of its turn: the
+  // stripes repeat every two panels, so CAN_NB pictures of one view cover
+  // every angle; a frame draws the picture (one image) in place of some
+  // fifty faces and overlays. key: what the picture depends on besides the
+  // view (colours, panels); n panels; r, lo, hi: the radius and the heights
+  // (m) the drawing spans at H = 0; H: its height now (the picture is
+  // moved up by it); fn(G, th, H) draws it. Only the moving layer at the
+  // closest zooms takes pictures (elsewhere fn draws at once), a few new
+  // ones a frame (fn draws at once meanwhile), kept within CAN_BYTES.
+  const CAN = new Map(), CAN_NB = 12, CAN_BYTES = 12 << 20, CAN_FRAME = 2;
+  let canBytes = 0, canFrame = -1, canMade = 0, canGen = 0;
+  function canopy(G, key, th, n, r, lo, hi, H, fn) {
+    if (G.off) return;
+    const ctx = G.ctx, m = ctx.getTransform ? ctx.getTransform() : null;
+    if (!G.cur || G.lod < 2 || !m || m.b || m.c || !GM.gfx || !GM.gfx.makeCanvas) { fn(G, th, H); return; }
+    const per = 2 * TAU / n, st = per / CAN_NB, step = Math.round((((th % per) + per) % per) / st) % CAN_NB;
+    const ds = m.a, k = key + '|' + G.rot + '|' + G.fx + ',' + G.fy + '|' + G.sa + ',' + G.sb + ',' + G.vs + '|' + Math.round(ds * 64) + '|' + step;
+    // the box of the drawing at H = 0, local px (the anchor at 0, 0)
+    const kk = 0.25 * SQ2 * G.rs, rx = r * kk * G.hw + 3, ry = r * kk * G.hh + 3;
+    const x0 = -rx, y0 = -hi * G.hu - 3, w = 2 * rx, h = (hi - lo) * G.hu + ry + 6;
+    let e = CAN.get(k);
+    if (e) { CAN.delete(k); CAN.set(k, e); } else {
+      if (GM.sprites && GM.sprites.inFrame && GM.sprites.inFrame()) {
+        const fr = GM.sprites.frame;
+        if (fr !== canFrame) { canFrame = fr; canMade = 0; }
+        if (canMade >= CAN_FRAME) { fn(G, th, H); return; }
+        canMade++;
+      }
+      const cw = Math.ceil(w * ds), ch = Math.ceil(h * ds), cv = GM.gfx.makeCanvas(cw, ch), c2 = cv.getContext('2d');
+      c2.setTransform(ds, 0, 0, ds, -x0 * ds, -y0 * ds);
+      const sv = [G.ctx, G.cur, G.pass, G.off, G.ox, G.oy];
+      G.ctx = c2; G.cur = 0; G.pass = ALL; G.off = false; G.ox = 0; G.oy = 0;
+      try { fn(G, step * st, 0); } finally { G.ctx = sv[0]; G.cur = sv[1]; G.pass = sv[2]; G.off = sv[3]; G.ox = sv[4]; G.oy = sv[5]; }
+      e = { cv, b: cw * ch * 4 };
+      CAN.set(k, e); canBytes += e.b; canGen++;
+      for (const [q, v] of CAN) { if (canBytes <= CAN_BYTES) break; CAN.delete(q); canBytes -= v.b; }
+    }
+    // (on whole device px: the picture maps one to one)
+    const dx = Math.round(m.a * (G.ox + x0) + m.e), dy = Math.round(m.d * (G.oy + y0 - H * G.hu) + m.f);
+    ctx.drawImage(e.cv, (dx - m.e) / m.a, (dy - m.f) / m.d, e.cv.width / ds, e.cv.height / ds);
   }
   // bulbs around a circle (visible half), chasing when `chase` >= 0
   function bulbs(G, a, b, r, h, n, rot, chase) {
@@ -606,8 +805,10 @@
         }
       });
       G.flush();
-      cone(G, 0, 0, 6.05, 6.5, 8.7, 16, c[0], PAL.white, th);
-      valance(G, 0, 0, 6.05, 6.5, 0.8, 16, c[1], c[0], th);
+      canopy(G, 'car|' + c[0] + c[1], th, 16, 6.1, 5.7, 8.7, 0, (G, t) => {
+        cone(G, 0, 0, 6.05, 6.5, 8.7, 16, c[0], PAL.white, t);
+        valance(G, 0, 0, 6.05, 6.5, 0.8, 16, c[1], c[0], t);
+      });
       bulbs(G, 0, 0, 6.08, 6.05, 16, th, running ? Math.floor(e.rt * 6) % 3 : -1);
       G.ball(0, 0, 8.9, 0.35, PAL.gold);
       flag(G, 0, 0, 10.0, 1.3, c[1], e.rt, 0.6);
@@ -711,7 +912,7 @@
     const nearSide = G.facing(side[0], side[1], side[2]) > 0 ? 1 : -1;
     const P = [];
     for (let i = 0; i <= NS; i++) { const row = []; for (let j = 0; j < 5; j++) row.push(sp(i, j)); P.push(row); }
-    const quad = (A, B, C, D, col, k, cull) => G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { cull, k });
+    const quad = (A, B, C, D, col, k, cull) => G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { cull, k, mat: o.hullMat });
     // far inner bulwark (visible above the deck)
     const farJ = nearSide > 0 ? 4 : 0;
     const deckAt = (i, sgn) => tf(S_(i), sgn * secW[i] * 0.92, 0);
@@ -720,7 +921,8 @@
       const dp = [];
       for (let i = 0; i <= NS; i++) { const q = deckAt(i, 1); dp.push(q[0], q[1], q[2]); }
       for (let i = NS; i >= 0; i--) { const q = deckAt(i, -1); dp.push(q[0], q[1], q[2]); }
-      G.face(dp, o.deck, { n: up });
+      // (its own planks drawn below at the closest zoom: a painted grain under them)
+      G.face(dp, o.deck, { n: up, mat: 'grain' });
       if (G.lod >= 2) {
         G.beginSeg();
         for (let k = -2; k <= 2; k++) {
@@ -744,7 +946,7 @@
         const fa = (A[0] + C[0]) / 2 - mid[0], fb = (A[1] + C[1]) / 2 - mid[1], fh = (A[2] + C[2]) / 2 - mid[2];
         if (na * fa + nb * fb + nh * fh < 0) { na = -na; nb = -nb; nh = -nh; }
         if (G.facing(na, nb, nh) <= 0) continue;
-        G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { n: [na, nb, nh] });
+        G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { n: [na, nb, nh], mat: o.hullMat });
       }
     }
     // gunwale stripe + shields on the near side
@@ -813,7 +1015,7 @@
       };
       boat(G, {
         L: 6.6, W: 2.0, sheer: 1.5, gun: 0.5, depth: 2.0, tf, tn,
-        hull: c[0], hull2: shd(c[0], 0.82), inner: shd(c[0], 0.7), deck: PAL.wood, stripe: c[1], shields: true,
+        hull: c[0], hull2: shd(c[0], 0.82), inner: shd(c[0], 0.7), deck: PAL.wood, stripe: c[1], shields: true, hullMat: 'plank',
         onDeck: deckRiders,
       });
       // dragon head & tail (centre plane)
@@ -875,7 +1077,7 @@
       const inv = Math.abs(al) > 1.9;
       boat(G, {
         L: 4.4, W: 1.8, sheer: 0.7, gun: 0.55, depth: 1.5, tf, tn,
-        hull: c[0], hull2: shd(c[0], 0.8), inner: PAL.dark, deck: '#8a8f98', stripe: c[1], shields: false,
+        hull: c[0], hull2: shd(c[0], 0.8), inner: PAL.dark, deck: '#8a8f98', stripe: c[1], shields: false, hullMat: 'metal',
         onDeck: inv ? null : () => {
           for (let row = 0; row < 3; row++) {
             const s = -2.6 + row * 2.6;
@@ -971,7 +1173,7 @@
       G.box(-5.7, -5.7, 0, 5.7, 5.7, 0.35, '#5a5a5e', { topColor: '#3f4a38' });
       const wallC = c[0], trim = c[2];
       const house = () => {
-        G.box(-4.8, -4.6, 0.35, 2.2, 3.4, 5.2, wallC);
+        G.box(-4.8, -4.6, 0.35, 2.2, 3.4, 5.2, wallC, PLANK);
         // windows on the two visible walls
         if (G.lod >= 1) {
           const aF = G.ga > 0 ? 2.2 : -4.8, bF = G.gb > 0 ? 3.4 : -4.6, sa = G.ga > 0 ? 1 : -1, sb = G.gb > 0 ? 1 : -1;
@@ -989,10 +1191,10 @@
         }
         // gable roof (ridge along b)
         const ra = -1.3, rh = 8.1, e0 = 2.7, e1 = -5.3, eh = 5.0;
-        const gab = side => { const bb = side > 0 ? 3.4 : -4.6; G.face([2.2, bb, 5.2, -4.8, bb, 5.2, ra, bb, rh - 0.3], wallC, { cull: false, n: [0, side, 0] }); };
+        const gab = side => { const bb = side > 0 ? 3.4 : -4.6; G.face([2.2, bb, 5.2, -4.8, bb, 5.2, ra, bb, rh - 0.3], wallC, { cull: false, n: [0, side, 0], mat: 'plank' }); };
         if (G.gb > 0) gab(1); else gab(-1);
         const back = [e1, -5.0, eh, ra, -5.0, rh, ra, 3.8, rh, e1, 3.8, eh], front = [e0, -5.0, eh, ra, -5.0, rh, ra, 3.8, rh, e0, 3.8, eh];
-        if (G.ga > 0) { G.face(back, c[1]); G.face(front, c[1]); } else { G.face(front, c[1]); G.face(back, c[1]); }
+        if (G.ga > 0) { G.face(back, c[1], SHINGLE); G.face(front, c[1], SHINGLE); } else { G.face(front, c[1], SHINGLE); G.face(back, c[1], SHINGLE); }
         if (G.lod >= 2) {
           G.beginSeg();
           for (let k = 1; k < 4; k++) { const u = k / 4; for (const ea of [e0, e1]) { const a = ea + (ra - ea) * u, h = eh + (rh - eh) * u; G.seg(a, -5.0, h, a, 3.8, h); } }
@@ -1003,7 +1205,7 @@
         G.box(-3.4, 1.4, 6.3, -2.6, 2.2, 8.9, '#6a5a58');
       };
       const tower = () => {
-        G.box(2.9, 1.7, 0.35, 5.3, 4.6, 6.2, shd(wallC, 1.1));
+        G.box(2.9, 1.7, 0.35, 5.3, 4.6, 6.2, shd(wallC, 1.1), PLANK);
         if (G.lod >= 1) {
           const aF = G.ga > 0 ? 5.3 : 2.9, bF = G.gb > 0 ? 4.6 : 1.7, sa = G.ga > 0 ? 1 : -1, sb = G.gb > 0 ? 1 : -1;
           G.fill([aF + sa * 0.02, 2.7, 3.6, aF + sa * 0.02, 3.6, 3.6, aF + sa * 0.02, 3.6, 5.0, aF + sa * 0.02, 2.7, 5.0], windowGlow(9, t, running), shd(trim, 0.6), 0.8);
@@ -1089,7 +1291,7 @@
       const gt = P[0], walkers = P[1], m = mazeOf(r.id | 0), n = m.n, A = 10, cs = 2 * A / n, T = 0.32, HH = 2.3;
       G.box(-A, -A, 0, A, A, 0.2, PAL.concrete, { topColor: PAL.hedgeFloor });
       const top = U.mix(c[0], c[1], 0.45), side = c[0];
-      const hedge = (a0, b0, a1, b1, k) => G.box(a0, b0, 0.2, a1, b1, 0.2 + HH, side, { topColor: shd(top, 1 + (hash(k, 3) - 0.5) * 0.12) });
+      const hedge = (a0, b0, a1, b1, k) => G.box(a0, b0, 0.2, a1, b1, 0.2 + HH, side, { topColor: shd(top, 1 + (hash(k, 3) - 0.5) * 0.12), mat: 'leaf' });
       const waWall = (i, j) => { const a = -A + i * cs; hedge(a - T, -A + j * cs - T, a + T, -A + (j + 1) * cs + T, i * 31 + j); };
       const wbWall = (i, j) => { const b = -A + j * cs; hedge(-A + i * cs - T, b - T, -A + (i + 1) * cs + T, b + T, i * 17 + j * 5 + 999); };
       const fa = G.ga > 0, fb = G.gb > 0;
@@ -1607,10 +1809,10 @@
       const nose = [[2.7, 1.95, 0.2], [2.7, -1.95, 0.2], [1.7, -1.8, 1.55], [1.7, 1.8, 1.55]];
       const cab = [pt(-2.7, -1.95, 0.2), pt(-2.7, 1.95, 0.2), pt(-2.5, 1.8, 1.55), pt(-2.5, -1.8, 1.55)];
       const nq = nose.map(q => pt(q[0], q[1], q[2]));
-      const qf = (A, col) => G.face([A[0][0], A[0][1], A[0][2], A[1][0], A[1][1], A[1][2], A[2][0], A[2][1], A[2][2], A[3][0], A[3][1], A[3][2]], col, { cull: true });
+      const qf = (A, col, mat) => G.face([A[0][0], A[0][1], A[0][2], A[1][0], A[1][1], A[1][2], A[2][0], A[2][1], A[2][2], A[3][0], A[3][1], A[3][2]], col, mat ? { cull: true, mat } : CULL);
       const sideQ = s => [pt(-2.7, s * 1.95, 0.2), pt(2.7, s * 1.95, 0.2), pt(1.7, s * 1.8, 1.55), pt(-2.5, s * 1.8, 1.55)];
       // winding: outward normals
-      qf([nq[0], nq[1], nq[2], nq[3]].reverse(), '#23303e');
+      qf([nq[0], nq[1], nq[2], nq[3]].reverse(), '#23303e', 'glass');
       qf(cab.reverse(), shd(c[0], 0.9));
       qf(sideQ(1).reverse(), c[0]);
       qf(sideQ(-1), c[0]);
@@ -1646,7 +1848,7 @@
       const wall = k => {
         const A0 = B[k], A1 = B[(k + 1) & 3], T1 = T[(k + 1) & 3], T0 = T[k];
         const p = [A0[0], A0[1], HB, A1[0], A1[1], HB, T1[0], T1[1], HT + (k === 1 ? 0.5 : 0), T0[0], T0[1], HT + (k === 0 ? 0.5 : 0)];
-        if (!G.face(p, c[0], { cull: true })) return;
+        if (!G.face(p, c[0], { cull: true, mat: 'plank' })) return;
         if (G.lod < 1) return;
         // windows / door via bilinear points on the wall
         const at = (u, v) => [A0[0] + (A1[0] - A0[0]) * u + (T0[0] + (T1[0] - T0[0]) * u - A0[0] - (A1[0] - A0[0]) * u) * v,
@@ -1669,8 +1871,8 @@
       const roofB = [e0[1][0], e0[1][1], HT + 0.4, ra0[0], ra0[1] - 0.5, ra0[2], ra1[0], ra1[1] + 0.5, ra1[2], e0[2][0], e0[2][1], HT + 0.5];
       const gab0 = [T[0][0], T[0][1], HT + 0.5, T[1][0], T[1][1], HT, ra0[0], ra0[1], ra0[2] - 0.2];
       const gab1 = [T[3][0], T[3][1], HT, T[2][0], T[2][1], HT + 0.5, ra1[0], ra1[1], ra1[2] - 0.2];
-      G.face(G.gb > 0 ? gab1 : gab0, c[0], { k: 0.95 });
-      if (G.ga > 0) { G.face(roofA, c[1]); G.face(roofB, c[1]); } else { G.face(roofB, c[1]); G.face(roofA, c[1]); }
+      G.face(G.gb > 0 ? gab1 : gab0, c[0], { k: 0.95, mat: 'plank' });
+      if (G.ga > 0) { G.face(roofA, c[1], SHINGLE); G.face(roofB, c[1], SHINGLE); } else { G.face(roofB, c[1], SHINGLE); G.face(roofA, c[1], SHINGLE); }
       // chimney (leaning) + smoke
       G.ob([ra1[0] - 1.3, ra1[1] - 0.8, ra1[2] + 0.2], [0.35, 0, 0.1], [0, 0.35, 0], [0.25, 0, 1.2], '#8a5a4a');
       G.mv(1);
@@ -2072,8 +2274,8 @@
       const n = 6, a0 = 1.1, a1 = 1.75, h0 = 2.62, h1 = 2.3;
       for (let i = 0; i < n; i++) {
         const b0 = -1.65 + i * 3.3 / n, b1 = b0 + 3.3 / n;
-        G.face([a0, b0, h0, a1, b0, h1, a1, b1, h1, a0, b1, h0], i & 1 ? PAL.white : (o.awning || c[1]));
-        if (G.lod >= 2) G.face([a1, b0, h1, a1, b1, h1, a1 + 0.02, (b0 + b1) / 2, h1 - 0.3], i & 1 ? PAL.white : (o.awning || c[1]), { n: [1, 0, 0] });
+        G.face([a0, b0, h0, a1, b0, h1, a1, b1, h1, a0, b1, h0], i & 1 ? PAL.white : (o.awning || c[1]), CANVAS_2);
+        if (G.lod >= 2) G.face([a1, b0, h1, a1, b1, h1, a1 + 0.02, (b0 + b1) / 2, h1 - 0.3], i & 1 ? PAL.white : (o.awning || c[1]), { n: [1, 0, 0], mat: 'canvas' });
       }
     };
     const frontStuff = () => {
@@ -2165,7 +2367,7 @@
       const rf = [1.5, -1.8, 2.45, -0.2, -1.8, ridge, -0.2, 1.8, ridge, 1.5, 1.8, 2.45], rb = [-1.9, -1.8, 2.45, -0.2, -1.8, ridge, -0.2, 1.8, ridge, -1.9, 1.8, 2.45];
       const gs = G.gb > 0 ? 1.6 : -1.6;
       G.face([1.2, gs, 2.5, -1.6, gs, 2.5, -0.2, gs, ridge - 0.1], c[0], { n: [0, Math.sign(gs), 0] });
-      if (G.ga > 0) { G.face(rb, c[2]); G.face(rf, c[2]); } else { G.face(rf, c[2]); G.face(rb, c[2]); }
+      if (G.ga > 0) { G.face(rb, c[2], SHINGLE); G.face(rf, c[2], SHINGLE); } else { G.face(rf, c[2], SHINGLE); G.face(rb, c[2], SHINGLE); }
       // WC board (the per-frame layer: its word follows the language)
       G.mv(1);
       if (G.off) return;
@@ -2242,7 +2444,7 @@
       const rf = [1.55, -2.05, 3.1, 0, -2.05, 4.7, 0, 2.05, 4.7, 1.55, 2.05, 3.1], rb = [-1.55, -2.05, 3.1, 0, -2.05, 4.7, 0, 2.05, 4.7, -1.55, 2.05, 3.1];
       G.box(-1.35, -1.95, 3.0, 1.35, 1.95, 3.15, trim);
       G.face([1.3, near * 1.9, 3.15, -1.3, near * 1.9, 3.15, 0, near * 1.9, 4.55], trim, { n: [0, near, 0] });
-      if (G.ga > 0) { G.face(rb, roof); G.face(rf, roof); } else { G.face(rf, roof); G.face(rb, roof); }
+      if (G.ga > 0) { G.face(rb, roof, SHINGLE); G.face(rf, roof, SHINGLE); } else { G.face(rf, roof, SHINGLE); G.face(rb, roof, SHINGLE); }
       if (cat === 'transport' && G.lod >= 1) { G.disc(0, near * 1.92, 3.75, 0.5, '#f8f4e8', PAL.dark, 0.8); G.line(0, near * 1.93, 3.75, 0, near * 1.93, 4.05, PAL.dark, 0.8); G.line(0, near * 1.93, 3.75, 0.2, near * 1.93, 3.75, PAL.dark, 0.8); }
       else flag(G, 0, 0, 5.9, 1.0, trim, G.rt, 0.7);
     } else if (cat === 'coaster') {
@@ -2269,7 +2471,7 @@
       const back = [-1.5, -2.0, 3.35, -1.5, 2.0, 3.35, -1.5, 2.0, 4.6, -1.5, -2.0, 4.6];
       if (G.ga < 0) G.face(back, shd(roof, 0.85), { n: [-1, 0, 0] });
       G.face(G.gb > 0 ? sideR : sideL, shd(roof, 0.9), { n: [0, G.gb > 0 ? 1 : -1, 0] });
-      G.face(top, roof, { n: [1.25, 0, 3] });
+      G.face(top, roof, { n: [1.25, 0, 3], mat: 'metal' });
       if (G.lod >= 1) {
         for (const k of [-1.1, 0.1]) {
           const u0 = (k + 1.5) / 3, u1 = (k + 0.55 + 1.5) / 3, h0 = 3.36 + 1.25 * (1 - u0), h1 = 3.36 + 1.25 * (1 - u1);
@@ -2320,12 +2522,12 @@
         else G.fill([-1.71, bc - 0.8, 1.3, -1.71, bc + 0.8, 1.3, -1.71, bc + 0.8, 2.5, -1.71, bc - 0.8, 2.5], '#34424e', '#7a5a34', 1.2);
         // striped awning over the walkway window
         if (G.gb * side < 0) {
-          for (let k = 0; k < 4; k++) { const a0 = -1.2 + k * 0.6; G.face([a0, wb, 3.0, a0 + 0.6, wb, 3.0, a0 + 0.6, wb - side * 0.7, 2.55, a0, wb - side * 0.7, 2.55], k & 1 ? PAL.white : RED); }
+          for (let k = 0; k < 4; k++) { const a0 = -1.2 + k * 0.6; G.face([a0, wb, 3.0, a0 + 0.6, wb, 3.0, a0 + 0.6, wb - side * 0.7, 2.55, a0, wb - side * 0.7, 2.55], k & 1 ? PAL.white : RED, CANVAS_2); }
         }
       }
       // striped pyramid roof
       const ap = [0, bc, 6.1], cs = [[-2.0, bc - 1.85], [2.0, bc - 1.85], [2.0, bc + 1.85], [-2.0, bc + 1.85]];
-      for (let k = 0; k < 4; k++) { const A = cs[k], B = cs[(k + 1) & 3]; G.face([A[0], A[1], 3.4, B[0], B[1], 3.4, ap[0], ap[1], ap[2]], k & 1 ? PAL.white : RED, { cull: true }); }
+      for (let k = 0; k < 4; k++) { const A = cs[k], B = cs[(k + 1) & 3]; G.face([A[0], A[1], 3.4, B[0], B[1], 3.4, ap[0], ap[1], ap[2]], k & 1 ? PAL.white : RED, CANVAS); }
       G.ball(0, bc, 6.25, 0.3, GOLD);
       // turnstile toward the walkway
       if (G.lod >= 2) { const tb = side * 2.3; G.cyl(0.9, tb, 0.22, 1.2, 0.18, PAL.metal); G.line(0.9, tb, 1.1, 0.9, tb - side * 0.8, 1.1, PAL.metal, 1); }
@@ -2337,10 +2539,10 @@
       if (G.lod >= 1) G.box(-0.78, b - 0.68, 4.2, 0.78, b + 0.68, 4.6, RED, { k: 1 });
       G.box(-0.95, b - 0.85, PH, 0.95, b + 0.85, PH + 0.45, RED);
       const t = PH + 0.45;
-      G.face([-0.95, b - 0.85, t, 0.95, b - 0.85, t, 0, b, t + 1.6], RED, { cull: true });
-      G.face([0.95, b - 0.85, t, 0.95, b + 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), { cull: true });
-      G.face([0.95, b + 0.85, t, -0.95, b + 0.85, t, 0, b, t + 1.6], RED, { cull: true });
-      G.face([-0.95, b + 0.85, t, -0.95, b - 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), { cull: true });
+      G.face([-0.95, b - 0.85, t, 0.95, b - 0.85, t, 0, b, t + 1.6], RED, SHINGLE_C);
+      G.face([0.95, b - 0.85, t, 0.95, b + 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), SHINGLE_C);
+      G.face([0.95, b + 0.85, t, -0.95, b + 0.85, t, 0, b, t + 1.6], RED, SHINGLE_C);
+      G.face([-0.95, b + 0.85, t, -0.95, b - 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), SHINGLE_C);
       flag(G, 0, b, t + 3.1, 1.7, side > 0 ? '#3a8ad8' : '#f0c030', rt, 0.6);
     };
     const board = () => {
@@ -2439,7 +2641,7 @@
       }
       G.push(0, () => {
         G.cyl(0, 0, 0.45, 2.4, 1.15, c[1]);
-        cone(G, 0, 0, 1.7, 2.4, 4.0, 10, c[0], PAL.white, th);
+        canopy(G, 'cup|' + c[0], th, 10, 1.75, 2.4, 4.0, 0, (G, t) => cone(G, 0, 0, 1.7, 2.4, 4.0, 10, c[0], PAL.white, t));
         G.ball(0, 0, 4.2, 0.3, PAL.gold);
       });
       G.flush();
@@ -2479,10 +2681,13 @@
         });
       }
       G.flush();
-      G.cyl(0, 0, TOP - 0.2, TOP + 0.9, 3.3, c[0], { top: false });
-      if (G.lod >= 1) band(G, 0, 0, 3.31, TOP - 0.2, TOP + 0.9, 16, c[0], PAL.white, th, { k: 1 });
-      cone(G, 0, 0, 3.5, TOP + 0.9, TOP + 3.2, 16, c[1], c[0], th);
-      valance(G, 0, 0, 3.5, TOP + 0.9, 0.6, 16, c[0], c[1], th);
+      canopy(G, 'swg|' + c[0] + c[1], th, 16, 3.55, 10.2, 14.2, TOP - 11, (G, t, H) => {
+        const T0 = 11 + H;
+        G.cyl(0, 0, T0 - 0.2, T0 + 0.9, 3.3, c[0], { top: false });
+        if (G.lod >= 1) band(G, 0, 0, 3.31, T0 - 0.2, T0 + 0.9, 16, c[0], PAL.white, t, { k: 1 });
+        cone(G, 0, 0, 3.5, T0 + 0.9, T0 + 3.2, 16, c[1], c[0], t);
+        valance(G, 0, 0, 3.5, T0 + 0.9, 0.6, 16, c[0], c[1], t);
+      });
       bulbs(G, 0, 0, 3.52, TOP + 0.4, 16, th, P[3]);
       G.ball(0, 0, TOP + 3.4, 0.3, PAL.gold);
     },
@@ -2582,7 +2787,7 @@
     slide: { art: 'slide' },
     bumper: { art: 'bumper', sb: 0.75, front: true },
     ferris: { art: 'ferris', front: true },
-    maze: { art: 'maze', sa: 0.8, sb: 0.8 },
+    maze: { art: 'maze', sa: 0.8, sb: 0.8, up: 20 },
     haunted: { art: 'haunted', front: true },
     lookout: { art: 'lookout', sa: 2 / 3, sb: 2 / 3, vs: 44 / 41 },
     ship: { art: 'ship', sb: 2 / 3, front: true },
@@ -2634,6 +2839,13 @@
       RR.mode = (spec.modes && spec.modes[a.mode]) || a.mode; RR.cycles = a.cycles;
       G.ids = a.ids;
     }
+    // The moving parts are drawn onto the scene (or recorded for it), whose line caps and joins are
+    // whatever the drawer before them left; G.line and the art set neither. So one strip of a ride
+    // drew its tubes round-ended and the next square-ended, and a ride layer kept whichever its
+    // first strip found. They are set here to what the scene held for almost every ride strip in
+    // main (butt caps, round joins: the coaster cars set them, 77-classic-track.ui.js carA). Round
+    // caps, as sprites get, matched main's picture worse (4x the pixels off by more than 80 at zoom 2).
+    if (pass === ANIM) { p.ctx.lineCap = 'butt'; p.ctx.lineJoin = 'round'; }
     if (spec.pad && pass === BASE) {
       const w = o.type.w * 2 / (spec.sa || 1), h = o.type.h * 2 / (spec.sb || 1);
       G.box(-w + 0.15, -h + 0.15, 0, w - 0.15, h - 0.15, 0.4, PAL.concrete, { k: 0.95 });
@@ -2656,10 +2868,15 @@
     SAVE: 14, RESTORE: 15, TRANSLATE: 16, ROTATE: 17, SCALE: 18, TRANSFORM: 19, FTEXT: 20, STEXT: 21, SET: 22, DASH: 23, IMAGE: 24, RIDER: 25 };
   const measure = (() => { let c = null; return (font, str) => { if (!c) c = document.createElement('canvas').getContext('2d'); c.font = font; return c.measureText(str); }; })();
   class Rec {
-    constructor() { this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1; }
-    // into: a ride's last record, whose arrays are written again (no garbage a frame)
-    begin(real, into) {
-      this.real = real; this.stack.length = 0; this.free = 0; this.at = -1;
+    constructor() {
+      this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
+      this.y0 = 0; this.y1 = 0; this.rot = 0; this.box = null; this.unb = 0;
+    }
+    // into: a ride's last record, whose arrays are written again (no garbage a frame); rot: the pen's rotation
+    begin(real, into, rot) {
+      this.real = real; this.stack.length = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
+      this.box = into && into.box ? into.box : [0, 0, 0, 0];
+      this.box[0] = this.box[2] = 1e9; this.box[1] = this.box[3] = -1e9;
       if (into && into.ops) { this.ops = into.ops; this.objs = into.objs; this.span = into.span; this.ops.length = this.objs.length = this.span.length = 0; }
       else { this.ops = []; this.objs = []; this.span = []; }
       const st = this.st;
@@ -2674,25 +2891,45 @@
     // rectangle, in the coordinates of the record (span: [op index, x0, x1]);
     // a path drawn under a transform of its own (free) has no extent.
     x_(x0, x1) { if (x0 < this.x0) this.x0 = x0; if (x1 > this.x1) this.x1 = x1; }
+    y_(y0, y1) { if (y0 < this.y0) this.y0 = y0; if (y1 > this.y1) this.y1 = y1; }
+    // the box of the whole record (L-px of the record; box_ of anything drawn under a transform of its own: unbounded)
+    box_(x0, x1, y0, y1) {
+      if (this.free) { this.unb = 1; return; }
+      const b = this.box;
+      if (x0 < b[0]) b[0] = x0; if (x1 > b[1]) b[1] = x1; if (y0 < b[2]) b[2] = y0; if (y1 > b[3]) b[3] = y1;
+    }
+    // how far a stroke reaches past its path (a mitred corner up to miterLimit / 2 widths)
+    reach_() {
+      const lw = Math.max(1, this.st.lineWidth || 1);
+      return (this.st.lineJoin === 'miter' ? lw * Math.max(1, this.st.miterLimit || 10) / 2 : lw) + 1;
+    }
     close_() {
       if (this.at < 0) return;
       const w = Math.max(1, this.st.lineWidth || 1);
       this.span.push(this.at, this.free ? -1e9 : this.x0 - w, this.free ? 1e9 : this.x1 + w);
+      if (this.x0 <= this.x1) { const r = this.reach_(); this.box_(this.x0 - r, this.x1 + r, this.y0 - r, this.y1 + r); }
       this.at = -1;
     }
-    beginPath() { this.close_(); this.at = this.ops.length; this.x0 = 1e9; this.x1 = -1e9; this.ops.push(OP.BEGIN); }
+    beginPath() { this.close_(); this.at = this.ops.length; this.x0 = this.y0 = 1e9; this.x1 = this.y1 = -1e9; this.ops.push(OP.BEGIN); }
     closePath() { this.ops.push(OP.CLOSE); }
-    moveTo(x, y) { this.x_(x, x); this.ops.push(OP.MOVE, x, y); }
-    lineTo(x, y) { this.x_(x, x); this.ops.push(OP.LINE, x, y); }
-    quadraticCurveTo(a, b, x, y) { this.x_(Math.min(a, x), Math.max(a, x)); this.ops.push(OP.QUAD, a, b, x, y); }
-    bezierCurveTo(a, b, c, d, x, y) { this.x_(Math.min(a, c, x), Math.max(a, c, x)); this.ops.push(OP.BEZ, a, b, c, d, x, y); }
-    arc(x, y, r, a0, a1, ccw) { this.x_(x - r, x + r); this.ops.push(OP.ARC, x, y, r, a0, a1, ccw ? 1 : 0); }
-    ellipse(x, y, rx, ry, rot, a0, a1, ccw) { const q = Math.max(rx, ry); this.x_(x - q, x + q); this.ops.push(OP.ELL, x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0); }
-    rect(x, y, w, h) { this.x_(Math.min(x, x + w), Math.max(x, x + w)); this.ops.push(OP.RECT, x, y, w, h); }
+    moveTo(x, y) { this.x_(x, x); this.y_(y, y); this.ops.push(OP.MOVE, x, y); }
+    lineTo(x, y) { this.x_(x, x); this.y_(y, y); this.ops.push(OP.LINE, x, y); }
+    quadraticCurveTo(a, b, x, y) { this.x_(Math.min(a, x), Math.max(a, x)); this.y_(Math.min(b, y), Math.max(b, y)); this.ops.push(OP.QUAD, a, b, x, y); }
+    bezierCurveTo(a, b, c, d, x, y) { this.x_(Math.min(a, c, x), Math.max(a, c, x)); this.y_(Math.min(b, d, y), Math.max(b, d, y)); this.ops.push(OP.BEZ, a, b, c, d, x, y); }
+    arc(x, y, r, a0, a1, ccw) { this.x_(x - r, x + r); this.y_(y - r, y + r); this.ops.push(OP.ARC, x, y, r, a0, a1, ccw ? 1 : 0); }
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw) { const q = Math.max(rx, ry); this.x_(x - q, x + q); this.y_(y - q, y + q); this.ops.push(OP.ELL, x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0); }
+    rect(x, y, w, h) { this.x_(Math.min(x, x + w), Math.max(x, x + w)); this.y_(Math.min(y, y + h), Math.max(y, y + h)); this.ops.push(OP.RECT, x, y, w, h); }
     fill() { this.ops.push(OP.FILL); }
     stroke() { this.ops.push(OP.STROKE); }
-    fillRect(x, y, w, h) { this.close_(); this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w), this.free ? 1e9 : Math.max(x, x + w)); this.ops.push(OP.FRECT, x, y, w, h); }
-    strokeRect(x, y, w, h) { this.close_(); const lw = this.st.lineWidth || 1; this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w) - lw, this.free ? 1e9 : Math.max(x, x + w) + lw); this.ops.push(OP.SRECT, x, y, w, h); }
+    fillRect(x, y, w, h) {
+      this.close_(); this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w), this.free ? 1e9 : Math.max(x, x + w)); this.ops.push(OP.FRECT, x, y, w, h);
+      this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+    }
+    strokeRect(x, y, w, h) {
+      this.close_(); const lw = this.st.lineWidth || 1; this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w) - lw, this.free ? 1e9 : Math.max(x, x + w) + lw); this.ops.push(OP.SRECT, x, y, w, h);
+      const r = this.reach_();
+      this.box_(Math.min(x, x + w) - r, Math.max(x, x + w) + r, Math.min(y, y + h) - r, Math.max(y, y + h) + r);
+    }
     save() { this.stack.push([Object.assign({}, this.st), this.free]); this.ops.push(OP.SAVE); }
     restore() { const t = this.stack.pop(); if (t) { this.st = t[0]; this.free = t[1]; } this.ops.push(OP.RESTORE); }
     translate(x, y) { this.free = 1; this.ops.push(OP.TRANSLATE, x, y); }
@@ -2700,15 +2937,27 @@
     scale(x, y) { this.free = 1; this.ops.push(OP.SCALE, x, y); }
     transform(a, b, c, d, e, f) { this.free = 1; this.ops.push(OP.TRANSFORM, a, b, c, d, e, f); }
     end() { this.close_(); return this; }
-    fillText(t, x, y) { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.FTEXT, this.objs.length, x, y); this.objs.push(String(t)); }
-    strokeText(t, x, y) { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
+    fillText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.FTEXT, this.objs.length, x, y); this.objs.push(String(t)); }
+    strokeText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
     measureText(t) { return measure(this.st.font, t); }
     setLineDash(d) { this.ops.push(OP.DASH, this.objs.length); this.objs.push(d.slice()); }
-    drawImage() { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length); this.objs.push(Array.prototype.slice.call(arguments)); }
+    drawImage() {
+      this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length);
+      const a = Array.prototype.slice.call(arguments), n = a.length;
+      this.objs.push(a);
+      // (the place it lands: (img, x, y[, w, h]) or (img, sx, sy, sw, sh, x, y, w, h))
+      const x = n >= 9 ? a[5] : a[1], y = n >= 9 ? a[6] : a[2], w = n >= 9 ? a[7] : n >= 5 ? a[3] : (a[0] && a[0].width) || 0, h = n >= 9 ? a[8] : n >= 5 ? a[4] : (a[0] && a[0].height) || 0;
+      this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+    }
     getTransform() { return this.real.getTransform(); }
     createLinearGradient(a, b, c, d) { return this.real.createLinearGradient(a, b, c, d); }
     createRadialGradient(a, b, c, d, e, f) { return this.real.createRadialGradient(a, b, c, d, e, f); }
-    rider(x, y, z, id, lod, dir, kind, fr) { this.ops.push(OP.RIDER, x, y, z, id, lod ? 1 : 0, dir === undefined ? -1 : dir, kind, fr); }
+    rider(x, y, z, id, lod, dir, kind, fr) {
+      this.ops.push(OP.RIDER, x, y, z, id, lod ? 1 : 0, dir === undefined ? -1 : dir, kind, fr);
+      // (G.rides.gfx.rider: a 20 x 27 figure anchored 10, 22 at 5 px over the seat, or a bar of 4.6 x 8)
+      const sx = I.sx(x, y, this.rot), sy = I.sy(x, y, z, this.rot);
+      this.box_(sx - 12, sx + 12, sy - 26, sy + 12);
+    }
   }
   for (const k of ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
     'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled']) {
@@ -2789,23 +3038,198 @@
   // and the view are the same. A view drawn by hand (a screenshot) always
   // gets a record of its own moment.
   const HOLD_MS = 25;
+  // ------------------------------------------------ the record as a layer
+  // Replaying the record once per strip cost a third of a classic frame at
+  // 5x throttle (busy park, zoom 1: 9.7 of 29 ms of render, of which 7 ms
+  // was the second to seventh strips). So in a view's own frames the record
+  // is painted once into a canvas of the ride's own (on whole device pixels,
+  // at an offset that keeps the overlay patterns' phase), and every strip
+  // draws its columns of that canvas one to one. The pixels are the
+  // record's: they differ from drawing straight onto the scene by the
+  // rounding of the antialiased edges (one or two units of a channel).
+  // Not for picks, ghosts (translucent), other canvases, or a record with
+  // text or a transform of its own (no box): those replay as before.
+  /** false: every strip replays the record (for comparisons). */
+  C.rideLayer = true;
+  const LAYER_PX = 1 << 21;
+  const LSTATE = ['fillStyle', 'strokeStyle', 'lineWidth', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled'];
+  const layerStats = { painted: 0, drawn: 0, replayed: 0, canvases: 0, bytes: 0, dropped: 0 };
+  // The layers that hold a canvas. A ride's record lives in a WeakMap, so a layer whose ride was
+  // removed (or replaced by a load) is not seen to go: every layer not drawn for LAYER_IDLE frames
+  // gives its canvas back (the ride makes a new one if it is drawn again), and the bytes of the
+  // ones that hold one are declared to the sprite cache's budget (G.sprites.reserve), as other
+  // pixel caches outside the atlas are.
+  const LAYER_IDLE = 300;
+  const LAYERS = new Set();
+  let layerSweep = -1;
+  function layerBytes(d) {
+    layerStats.bytes += d;
+    if (GM.sprites && GM.sprites.reserve) GM.sprites.reserve('classic.rideLayers', layerStats.bytes);
+  }
+  function layerFree(Y) {
+    if (Y.cv) { layerStats.canvases--; layerBytes(-Y.cv.width * Y.cv.height * 4); }
+    Y.cv = Y.c = Y.pen = null; Y.ver = -1; Y.w = Y.h = 0;
+    LAYERS.delete(Y);
+  }
+  function sweepLayers(fr) {
+    if (fr === layerSweep) return;
+    layerSweep = fr;
+    for (const Y of LAYERS) if (fr - Y.used > LAYER_IDLE || fr < Y.used) { layerFree(Y); layerStats.dropped++; }
+  }
+  GM.events.on('mapReset', () => { for (const Y of LAYERS) layerFree(Y); });
+  GM.events.on('skinChanged', () => { for (const Y of LAYERS) layerFree(Y); });
+  function layer(L, p, m) {
+    const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null, ctx = p.ctx;
+    if (!C.rideLayer || !view || ctx !== view.ctx || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
+        ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over' || !GM.gfx || !GM.gfx.makeCanvas) return false;
+    const b = L.box;
+    if (!(b[0] < b[1] && b[2] < b[3])) return true;
+    // (painted again in a later frame when a rider's sprite had no pixels yet)
+    let Y = L.lay;
+    const fr = GM.sprites ? GM.sprites.frame : 0;
+    sweepLayers(fr);
+    if (!Y || !Y.cv || Y.ver !== L.ver || (Y.dirty && Y.fr !== fr)) {
+      const dx0 = m.a * b[0] + m.e, dx1 = m.a * b[1] + m.e, dy0 = m.d * b[2] + m.f, dy1 = m.d * b[3] + m.f;
+      // (the canvas origin on a multiple of 128 x 64 device px: an overlay pattern repeats within it)
+      const X0 = Math.floor(dx0 / 128) * 128, Y0 = Math.floor(dy0 / 64) * 64, w = Math.ceil(dx1) - X0, h = Math.ceil(dy1) - Y0;
+      if (w <= 0 || h <= 0 || w * h > LAYER_PX) return false;
+      if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ver: -1, dirty: false, fr: -1, used: fr };
+      let cv = Y.cv;
+      if (!cv || cv.width < w || cv.height < h || cv.width * cv.height > 4 * w * h + 65536) {
+        if (cv) { layerStats.canvases--; layerBytes(-cv.width * cv.height * 4); }
+        cv = Y.cv = GM.gfx.makeCanvas(Math.ceil(w / 64) * 64, Math.ceil(h / 32) * 32);
+        Y.c = cv.getContext('2d'); Y.pen = null; Y.w = Y.h = 0;
+        layerStats.canvases++; layerBytes(cv.width * cv.height * 4);
+        LAYERS.add(Y);
+      }
+      const c = Y.c;
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.clearRect(0, 0, Math.max(Y.w, w), Math.max(Y.h, h));
+      // the context's state as the record found it
+      for (let i = 0; i < LSTATE.length; i++) { const k = LSTATE[i], v = ctx[k]; if (c[k] !== v) c[k] = v; }
+      c.setLineDash(ctx.getLineDash());
+      c.setTransform(m.a, 0, 0, m.d, m.e - X0, m.f - Y0);
+      Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ver = L.ver;
+      if (!Y.pen || Y.pen.rot !== p.rot) Y.pen = I.pen(c, p.rot);
+      const pen = Y.pen;
+      const missed = GF.missed;
+      GF.unclipped(function () { replay(null, L.ops, L.objs, pen, null); });
+      Y.dirty = GF.missed !== missed; Y.fr = fr;
+      layerStats.painted++;
+    }
+    Y.used = fr;
+    // this strip's columns (the strip's clip, set by 40-rides.ui.js, cuts the rest)
+    const s = GF.strip();
+    const u0 = Math.max(0, Math.floor(m.a * s.a + m.e) - Y.X0), u1 = Math.min(Y.w, Math.ceil(m.a * s.b + m.e) - Y.X0);
+    if (u1 > u0) ctx.drawImage(Y.cv, u0, 0, u1 - u0, Y.h, (Y.X0 + u0 - m.e) / m.a, (Y.Y0 - m.f) / m.d, (u1 - u0) / m.a, Y.h / m.d);
+    layerStats.drawn++;
+    return true;
+  }
+  C.rideLayerStats = function () { return Object.assign({}, layerStats); };
+  function draw(L, p, m) {
+    if (layer(L, p, m)) return;
+    layerStats.replayed++;
+    replay(REC, L.ops, L.objs, p, L.span);
+  }
+  // A ride whose moving parts stand still (not running, or between steps
+  // of its pose) records the same drawing frame after frame. Two things
+  // keep that from costing a record and a paint every frame:
+  //  * the pose: an art's pose(ride, phase, env) holds every number its
+  //    drawing reads from the run (A cached its pictures by it). For the
+  //    arts whose drawing does not also read the clock itself (TIMED:
+  //    flags, chase lights, flickers drawn from env.rt), the same pose,
+  //    riders, colours, mode, view and canopy pictures is the same record,
+  //    and the last one serves;
+  //  * a new record that equals the last one (same ops and arguments)
+  //    keeps the painted layer.
+  const TIMED = new Set(['carousel', 'haunted']);
+  // (arts whose drawing reads the clock in steps: the step goes into the key. The ferris wheel's bulbs
+  // chase at 5 Hz and the simulator's lamp blinks at 4 Hz while they run; the topSpin art's lamps (6 Hz),
+  // the launch tower's (4 Hz) and the drop tower's (8 Hz) at full detail. The carousel's flag and the
+  // haunted house's bats move with the clock itself: they record every frame. The slide's flag is in
+  // its static layer.)
+  const CLOCK = {
+    ferris: (e) => (e.running ? Math.floor(e.rt * 5) : 0),
+    simulator: (e) => (e.running ? Math.floor(e.rt * 4) : 0),
+    topSpin: (e) => (e.lod >= 2 ? Math.floor(e.rt * 6) : 0),
+    launchTower: (e) => (e.lod >= 2 ? Math.floor(e.rt * 4) : 0),
+    drop: (e) => (e.lod >= 2 ? Math.floor(e.rt * 8) : 0),
+  };
+  function lodOf(m) { const k = Math.hypot(m.a, m.b) / dpr(); return k >= 0.99 ? 2 : k >= 0.49 ? 1 : 0; }
+  function poseOf(spec, a, lod) {
+    const art = FLAT[spec.art];
+    PH.running = !!a.run; PH.progress = a.run ? a.u : 0; PH.t = a.T / TPS; PH.dur = Math.max(1, a.total / TPS); PH.riders = a.n;
+    EV.rt = EV.gt = a.t / TPS; EV.lod = lod; EV.running = !!a.run;
+    RR.mode = (spec.modes && spec.modes[a.mode]) || a.mode; RR.cycles = a.cycles;
+    return art.pose(RR, PH, EV);
+  }
+  function sameArr(x, y) {
+    if (!x || !y || x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  // the key of what a ride's record shows, kept in L (pose and riders copied)
+  function keyOf(L, spec, o, a, m) {
+    const pose = poseOf(spec, a, lodOf(m)), ids = a.ids || [], ck = CLOCK[spec.art];
+    if (ck) pose.push(ck(EV));
+    const same = L.pose !== undefined && sameArr(pose, L.pose) && ids.length === L.kids.length && sameArr(ids, L.kids) &&
+      a.mode === L.kmode && !!a.run === L.krun && o.c0 === L.kc0 && o.c1 === L.kc1 && o.c2 === L.kc2 && o.dir === L.kdir && canGen === L.kcg;
+    L.pose = pose; L.kids.length = 0; for (let i = 0; i < ids.length; i++) L.kids.push(ids[i]);
+    L.kmode = a.mode; L.krun = !!a.run; L.kc0 = o.c0; L.kc1 = o.c1; L.kc2 = o.c2; L.kdir = o.dir; L.kcg = canGen;
+    return same;
+  }
+  function sameObjs(x, y) {
+    if (x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) {
+      const u = x[i], v = y[i];
+      if (u === v) continue;
+      if (!Array.isArray(u) || !Array.isArray(v) || !sameArr(u, v)) return false;
+    }
+    return true;
+  }
+  const stillStats = { posed: 0, sameRec: 0, rec: 0 };
+  C.rideStillStats = function () { return Object.assign({}, stillStats); };
+  /** false: every frame records and paints (for comparisons). */
+  C.rideStill = true;
+  function holdState(L, time, a) {
+    L.time = time;
+    if (a) { L.t = a.t; L.u = a.u; L.T = a.T; L.n = a.n; L.run = !!a.run; L.cycles = a.cycles; L.mode = a.mode; L.ids = a.ids; } else L.t = NaN;
+  }
   function animOnce(spec, p, o, a) {
     const ctx = p.ctx, m = ctx.getTransform(), time = GM.render ? GM.render.time : 0;
     let L = RECS.get(o);
-    if (L && L.ctx === ctx && L.rot === p.rot && sameMatrix(m, L.m)) {
+    const fit = L && L.ctx === ctx && L.rot === p.rot && sameMatrix(m, L.m);
+    if (fit) {
       const same = L.time === time && (a ? a.t === L.t && a.u === L.u && a.T === L.T && a.n === L.n && !!a.run === L.run && a.cycles === L.cycles && a.mode === L.mode && a.ids === L.ids : L.t !== L.t);
       const held = !same && time > L.time && time - L.time < HOLD_MS && GM.sprites.inFrame() &&
         (a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
-      if (same || held) { replay(REC, L.ops, L.objs, p, L.span); return; }
+      if (same || held) { draw(L, p, m); return; }
     }
+    // a ride that stands still: the last record serves (the strips after this one find it `same`)
+    const keyed = C.rideStill && a && !TIMED.has(spec.art) && GM.sprites.inFrame();
+    if (L && keyed) {
+      if (keyOf(L, spec, o, a, m) && fit) { holdState(L, time, a); stillStats.posed++; draw(L, p, m); return; }
+    } else if (L) L.pose = undefined;
     let ok = true;
-    REC.begin(ctx, L);
+    // (two buffers a ride, written in turn: the new record is compared with the last)
+    const B = L ? L.bufs[L.cur ^ 1] : null;
+    REC.begin(ctx, B, p.rot);
     try { drawRide(spec, I.pen(REC, p.rot), o, ANIM, a); REC.end(); } catch (e) { ok = false; }
     if (!ok) { RECS.delete(o); drawRide(spec, p, o, ANIM, a); return; }
-    if (!L) RECS.set(o, L = {});
-    L.ctx = ctx; L.rot = p.rot; L.time = time; L.m = m; L.ops = REC.ops; L.objs = REC.objs; L.span = REC.span;
-    if (a) { L.t = a.t; L.u = a.u; L.T = a.T; L.n = a.n; L.run = !!a.run; L.cycles = a.cycles; L.mode = a.mode; L.ids = a.ids; } else L.t = NaN;
-    replay(REC, L.ops, L.objs, p, L.span);
+    if (!L) {
+      RECS.set(o, L = { ver: 0, cur: 0, bufs: [{}, {}], kids: [], pose: undefined });
+      if (keyed) keyOf(L, spec, o, a, m);
+    }
+    const nb = L.bufs[L.cur ^ 1], ob = L.bufs[L.cur];
+    nb.ops = REC.ops; nb.objs = REC.objs; nb.span = REC.span; nb.box = REC.box; nb.unb = REC.unb;
+    // the same drawing as the last record (in the same context and view): the painted layer holds
+    const eq = C.rideStill && fit && ob.ops && sameArr(nb.ops, ob.ops) && sameObjs(nb.objs, ob.objs) && nb.unb === ob.unb;
+    L.cur ^= 1;
+    stillStats.rec++;
+    if (eq) stillStats.sameRec++; else L.ver++;
+    L.ctx = ctx; L.rot = p.rot; L.m = m; L.ops = nb.ops; L.objs = nb.objs; L.span = nb.span; L.box = nb.box; L.unb = nb.unb;
+    holdState(L, time, a);
+    draw(L, p, m);
   }
   function rideRecord(spec) {
     const r = {
@@ -2815,6 +3239,9 @@
       classic: spec.art,
     };
     if (spec.front) r.front = function (p, o) { drawRide(spec, p, o, FRONT, null); };
+    // (up: L-px the cached sprites need above the box 40-rides.ui.js gives
+    // the ride's height, for art that stands taller over its far corner)
+    if (spec.up) r.finish = function (d) { d.h += spec.up; d.ay += spec.up; return d; };
     return r;
   }
   // shops face model north (44-shops.ui.js), A's stalls their +a

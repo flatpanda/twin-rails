@@ -61,6 +61,16 @@ export default async function (G, t) {
   n = 0;
   for (let i = 0; i < 30; i++) n += G.sim.advance(1000 / 60, 50);
   t.ok(n >= 118 && n <= 122, 'about 120 ticks in half a second at 8x, got ' + n);
+  // A slow frame: at most speed x 4 ticks are owed (or maxTicks), the rest is let go and counted.
+  G.sim.setSpeed(1);
+  t.eq(G.sim.advance(250, 1000), 4, 'a 250 ms gap at 1x: 4 ticks by default');
+  t.eq(G.sim.ticksDropped, 3, 'and 3.5 let go');
+  t.eq(G.sim.advance(250, 1000, 9), 7, 'with maxTicks 9 the 7.5 ticks of 250 ms run (with the half left over)');
+  t.eq(G.sim.ticksDropped, 0);
+  t.eq(G.sim.advance(1000 / 30, 1000), 1, 'the half and a frame of 1/30 s');
+  G.sim.advance(1000 / 60, 1000);
+  t.eq(G.sim.advance(1000, -1, 100), 1, 'a budget already spent: one tick, the rest let go');
+  t.eq(G.sim.ticksDropped, 29);
   G.sim.setSpeed(3);
   t.eq(G.sim.speed, 1, 'invalid speeds fall back to 1x');
   G.sim.togglePause(); t.eq(G.sim.speed, 0);

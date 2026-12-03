@@ -254,9 +254,8 @@
     slots.forEach(function (s) {
       box.appendChild(h('button.scn-slot', {
         on: { click: function () {
-          var r = G.save.fromSlot(s.slot);
-          if (!r.ok) { UI.loadFailed(r); return; }
-          leaveTitle();
+          var go = function (r) { if (!r.ok) { UI.loadFailed(r); return; } leaveTitle(); };
+          if (UI.loadSoon) UI.loadSoon(s.slot, go); else go(G.save.fromSlot(s.slot));
         } },
       },
       UI.slotThumb ? UI.slotThumb(s, 80, 50) : G.icons.el(s.slot === 'auto' ? 'calendar' : s.slot === 'quick' ? 'fast' : 'save', 16),

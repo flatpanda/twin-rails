@@ -148,6 +148,27 @@
       return commit(slot, S.pack(), entry, opts && opts.thumb !== undefined ? opts.thumb : pictureNow());
     },
     /**
+     * toSlot for a player waiting on the game: with S.background the game is
+     * snapshot now and compressed in slices by S.pump() over the next frames
+     * (fastMs a frame), so a big park does not freeze the screen for the
+     * fraction of a second the compression takes; done(r) gets toSlot's
+     * result once the slot is written (a slot function called before that,
+     * or leaving the page, finishes it at once). Without S.background it is
+     * toSlot. @returns {{ok, err, pending}} (pending: done comes later)
+     */
+    toSlotSoon: function (slot, opts, done) {
+      var r;
+      if (S.suspended || !S.background) { r = S.toSlot(slot, opts); if (done) done(r); return r; }
+      S.flush();
+      job = { slot: slot, entry: entryFor(slot), packer: G.lz.packer(G.lz.toAscii(S.serialize())),
+        thumb: opts && opts.thumb !== undefined ? opts.thumb : pictureNow(), done: done || null, fast: true };
+      return G.ok(0, { pending: true });
+    },
+    /** The slot a save being compressed in the background goes to (toSlotSoon, the autosave), or null. */
+    pending: function () { return job ? job.slot : null; },
+    /** Compression time a frame for a save the player waits on (toSlotSoon). */
+    fastMs: 10,
+    /**
      * Set by the UI: returns a preview picture of the game as it is now (a
      * data URL string) or null. Asked for by every save that is not handed
      * one (autosaves, the quick save). Headless: none.
@@ -161,6 +182,18 @@
       var data = G.platform.storage.get(PREFIX + slot);
       if (!data) return G.fail('save.err.missing');
       return S.load(data);
+    },
+    /**
+     * The first half of fromSlot: the slot's text, uncompressed (what load()
+     * takes), or null when there is no such slot. A UI calls load() with it
+     * in a task of its own, so that neither half makes one long frame.
+     */
+    slotText: function (slot) {
+      S.flush();
+      var data = G.platform.storage.get(PREFIX + slot);
+      if (!data) return null;
+      if (data.slice(0, ZTAG.length) !== ZTAG) return data;
+      try { return G.lz.unpackJson(data.slice(ZTAG.length)); } catch (e) { return data; }       // (load() says why)
     },
     hasSlot: function (slot) { S.flush(); return G.platform.storage.get(PREFIX + slot) !== null; },
     deleteSlot: function (slot) {
@@ -195,6 +228,7 @@
     /** Work on a pending background autosave for about `ms`. @returns {boolean} still busy */
     pump: function (ms) {
       if (!job) return false;
+      if (job.fast && ms < S.fastMs) ms = S.fastMs;
       var now = G.platform.now, t0 = now();
       do {
         if (job.packer.step(16384)) { finishJob(); return false; }
@@ -263,7 +297,7 @@
     var j = job;
     job = null;
     var r = commit(j.slot, ZTAG + j.packer.result(), j.entry, j.thumb);
-    if (!r.ok) G.platform.log('warn', 'autosave failed: ' + r.err);
+    if (j.done) { try { j.done(r); } catch (e) { G.reportError(e, 'save.done'); } } else if (!r.ok) G.platform.log('warn', 'autosave failed: ' + r.err);
   }
 
   // The snapshot must not be taken from inside the hook chain: modules that

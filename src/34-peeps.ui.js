@@ -557,9 +557,9 @@
       if (px < view.vx0 || px > view.vx1 || py < view.vy0 || py > view.vy1) return false;
       // in a footpath tunnel: out of sight, unless the underground view is on
       if (x >= 0 && y >= 0 && x < G.map.W && y < G.map.H && z + 3.25 <= G.map.base[(y | 0) * G.map.W + (x | 0)] && !R.opt.underground) return false;
-      var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3;
+      var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
       if (k < 0.4) { view.addSprite(tinySprite(view, ch, look), x, y, z, kind, id); return true; }
-      if (k < 0.75) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
+      if (low) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
       else {
         if (pose === PO.WALK && frame === 3) frame = 1;
         var lg = stride !== undefined && pose !== PO.WALK && holds(pose) ? legsOf(PO.WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
@@ -573,7 +573,7 @@
         }
       }
       if ((look >> 16) & 7) {
-        var it = PG.itemSprite(view, look, pose, dir, frame);
+        var it = PG.itemSprite(view, look, pose, dir, frame, low);
         if (it) view.addSprite(it, x, y, z, kind, id);
       }
       return true;
@@ -602,11 +602,11 @@
       if (item && !(up && !(v === 1 || v === 2))) itemFigure(ctx, item, ITEMC[(look >> 19) & 7], v, (look >> 25) & 1, up);
     },
     /** Overlay sprite of the item the look holds (null: none, or not shown in this pose / at this zoom). */
-    itemSprite: function (view, look, pose, dir, frame) {
+    itemSprite: function (view, look, pose, dir, frame, low) {
       var item = (look >> 16) & 7;
       if (!item || !holds(pose)) return null;
       var k = view.k;
-      if (k < 0.4 || (k < 0.75 && item > 2)) return null;
+      if (k < 0.4 || ((k < 0.75 || low) && item > 2)) return null;
       var vd = (dir - view.rot) & 3, up = raisedItem(item, pose, frame) ? 1 : 0;
       if (up && !(vd === 1 || vd === 2)) return null;           // at his mouth, hidden by his head
       var col = (look >> 19) & 7, child = (look >> 25) & 1, key = ((((item * 8 + col) * 2 + child) * 4) + vd) * 2 + up, ch = cacheFor(k), s = ch.item.get(key);
@@ -702,7 +702,7 @@
   R.registerEntityProvider('walk.demo', function (view) {
     var st = G.state && G.state.walk, d = st && st.demo;
     if (!d || !d.length) return;
-    var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = G.skins.resolve('peep', 'add');
+    var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
     for (var i = 0; i < d.length; i++) {
       var w = d[i], pose, frame;
       if (w.pose !== undefined) { pose = w.pose; frame = PG.frame(pose, t + w.id * 3, pose === PO.WALK ? 4 : 9); }

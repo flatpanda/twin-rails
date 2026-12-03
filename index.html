@@ -562,7 +562,7 @@ button.sb-item:hover { background: var(--hover-bg); }
   window.addEventListener('unhandledrejection', function (e) {
     add('unhandled rejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
   });
-  window.__BUILD = { stamp: '2026-12-03T04:25:56.835Z', files: '89', kind: 'release' };
+  window.__BUILD = { stamp: '2026-12-03T23:01:23.282Z', files: '89', kind: 'release' };
 })();
 </script>
 <script data-src="00-core.js">
@@ -574,7 +574,7 @@ button.sb-item:hover { background: var(--hover-bg); }
 var root = typeof globalThis !== 'undefined' ? globalThis : this;
 var G = root.G = root.G || {};
 
-G.VERSION = '1.0.0';
+G.VERSION = '1.1.0';
 /**
    * Save format version of the whole document; bump it when a build writes
    * saves an older build must not open, and register a migration when the
@@ -1421,6 +1421,7 @@ zh: {
 var G = globalThis.G;
 
 var LIMIT = 65535; // dictionary reset threshold
+var SLOTS = 1 << 17, MASK = SLOTS - 1, SHIFT = 32 - 17;      // packer's hash table
 
 /** Escape non-Latin-1 characters as \uXXXX (keeps JSON valid). */
 function toAscii(s) {
@@ -1445,7 +1446,10 @@ var n = s.length, done = n === 0, result = '', i = 1;
 
 var out = [], chunk = [(n & 0x7fff) + 32, ((n >>> 15) & 0x7fff) + 32];
 var buf = 0, nbits = 0, width = 9, count = 0;
-var dict = new Map();
+
+
+
+var keys = new Int32Array(SLOTS), codes = new Uint16Array(SLOTS);
 var prefix = done ? 0 : s.charCodeAt(0) & 255;
 function emit(code) {
 while ((1 << width) < 256 + count) width++;
@@ -1465,14 +1469,14 @@ if (done) return true;
 var end = Math.min(n, i + maxChars);
 for (; i < end; i++) {
 var c = s.charCodeAt(i) & 255;
-var key = prefix * 256 + c;
-var code = dict.get(key);
-if (code !== undefined) {
-prefix = code;
+var key = prefix * 256 + c + 1, h = Math.imul(key, -1640531535) >>> SHIFT, k;
+while ((k = keys[h]) !== 0 && k !== key) h = (h + 1) & MASK;
+if (k !== 0) {
+prefix = codes[h];
 } else {
 emit(prefix);
-if (256 + count >= LIMIT) { dict.clear(); count = 0; width = 9; }
-else dict.set(key, 256 + count - 1);
+if (256 + count >= LIMIT) { keys.fill(0); count = 0; width = 9; }
+else { keys[h] = key; codes[h] = 256 + count - 1; }
 prefix = c;
 }
 }
@@ -1482,7 +1486,7 @@ if (nbits > 0) chunk.push((buf & 0x7fff) + 32);
 out.push(String.fromCharCode.apply(null, chunk));
 result = out.join('');
 done = true;
-dict = null;
+keys = codes = null;
 return true;
 },
 /** The compressed text ('' until step() has returned true). */
@@ -1836,12 +1840,15 @@ return b + z2 + (z3 - z2) * (1 - a) + (z1 - z2) * (1 - c);
 var batchDepth = 0, batchRect = null;
 /**
    * Announce a change so renderers / caches can invalidate.
-   * Emits "mapChanged" {x0, y0, x1, y1, terrain, els} (inclusive tile rect).
+   * Emits "mapChanged" {x0, y0, x1, y1, terrain, els, look} (inclusive tile rect). look: only
+   * how things look changed (litter, a full bin, a smashed bench): where paths lead, what stands
+   * where and how high are as they were, so caches of those (G.rides' queue geometry) hold.
    */
-M.changed = function (x0, y0, x1, y1, terrain, elements) {
+M.changed = function (x0, y0, x1, y1, terrain, elements, look) {
 if (batchDepth > 0) {
-if (!batchRect) batchRect = { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements };
+if (!batchRect) batchRect = { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements, look: !!look };
 else {
+batchRect.look = batchRect.look && !!look;
 if (x0 < batchRect.x0) batchRect.x0 = x0;
 if (y0 < batchRect.y0) batchRect.y0 = y0;
 if (x1 > batchRect.x1) batchRect.x1 = x1;
@@ -1851,7 +1858,7 @@ batchRect.els = batchRect.els || !!elements;
 }
 return;
 }
-G.events.emit('mapChanged', { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements });
+G.events.emit('mapChanged', { x0: x0, y0: y0, x1: x1, y1: y1, terrain: !!terrain, els: !!elements, look: !!look });
 };
 /** Run fn with change events coalesced into one bounding-rect event. */
 M.batch = function (fn) {
@@ -2524,14 +2531,17 @@ for (var i = 0; i < (n || 1); i++) S.tick();
 /**
      * Frame driver: advance the sim by real elapsed time `dtMs` at the current
      * speed, spending at most `budgetMs` (ticks that do not fit are dropped,
-     * i.e. the game slows down instead of spiralling).
+     * i.e. the game slows down instead of spiralling). At most `maxTicks`
+     * (default speed x 4) are owed at once: more is dropped too.
+     * ticksDropped tells how many whole ticks this call let go.
      * @returns {number} ticks executed
      */
-advance: function (dtMs, budgetMs) {
+advance: function (dtMs, budgetMs, maxTicks) {
+S.ticksDropped = 0;
 if (S.speed === 0 || !G.state) { S.ticksLastFrame = 0; return 0; }
 acc += dtMs * C.TICKS_PER_SEC * S.speed / 1000;
-var max = S.speed * 4;
-if (acc > max) acc = max;
+var max = maxTicks || S.speed * 4;
+if (acc > max) { S.ticksDropped = Math.floor(acc - max); acc = max; }
 var n = 0, now = G.platform.now, t0 = now(), t = t0;
 while (acc >= 1) {
 S.tick();
@@ -2540,12 +2550,14 @@ n++;
 var t1 = now();
 S.tickMs += ((t1 - t) - S.tickMs) * 0.05;
 t = t1;
-if (t1 - t0 > budgetMs) { acc = acc % 1; break; }
+if (t1 - t0 > budgetMs) { S.ticksDropped += Math.floor(acc); acc = acc % 1; break; }
 }
 S.alpha = acc;
 S.ticksLastFrame = n;
 return n;
 },
+/** Whole ticks the last advance() let go (its budget or its cap). */
+ticksDropped: 0,
 };
 var acc = 0, inTick = false, deferred = [];
 function runDeferred() {
@@ -2598,6 +2610,10 @@ acc = 0;
 
 
 
+
+
+
+
 (function () {
 'use strict';
 var G = globalThis.G, M = G.map;
@@ -2607,21 +2623,24 @@ var SHORT = 48, LONG = 170;        // class bounds: short < SHORT <= medium < LO
 var MOW_AT = 100;                  // a handyman with the duty mows a lawn from this length on (A: MOW_AT)
 var NEAR = 2;                      // untidy(): long grass within this many tiles of a path
 var untidyN = 0;
-var dirty = null;
+var dirty = null, marks = [], MARKS = 32;
 
 function on() { return G.fusion.on('grass'); }
 function arr() { return G.state.grass.len; }
 function cls(v) { return v < SHORT ? 0 : v < LONG ? 1 : 2; }
 function mark(x, y) {
+if (marks.length <= MARKS * 2) marks.push(x, y);
 if (!dirty) { dirty = { x0: x, y0: y, x1: x, y1: y }; return; }
 if (x < dirty.x0) dirty.x0 = x; if (x > dirty.x1) dirty.x1 = x;
 if (y < dirty.y0) dirty.y0 = y; if (y > dirty.y1) dirty.y1 = y;
 }
 function flush() {
 if (!dirty) return;
-var d = dirty;
+var d = dirty, m = marks;
 dirty = null;
-G.events.emit('grassChanged', d);
+marks = [];
+if (m.length > MARKS * 2) { G.events.emit('grassChanged', d); return; }
+for (var k = 0; k < m.length; k += 2) G.events.emit('grassChanged', { x0: m[k], y0: m[k + 1], x1: m[k], y1: m[k + 1] });
 }
 /** Does something stand on the ground of tile index i? */
 function covered(i) {
@@ -4790,6 +4809,27 @@ var entry = entryFor(slot);
 return commit(slot, S.pack(), entry, opts && opts.thumb !== undefined ? opts.thumb : pictureNow());
 },
 /**
+     * toSlot for a player waiting on the game: with S.background the game is
+     * snapshot now and compressed in slices by S.pump() over the next frames
+     * (fastMs a frame), so a big park does not freeze the screen for the
+     * fraction of a second the compression takes; done(r) gets toSlot's
+     * result once the slot is written (a slot function called before that,
+     * or leaving the page, finishes it at once). Without S.background it is
+     * toSlot. @returns {{ok, err, pending}} (pending: done comes later)
+     */
+toSlotSoon: function (slot, opts, done) {
+var r;
+if (S.suspended || !S.background) { r = S.toSlot(slot, opts); if (done) done(r); return r; }
+S.flush();
+job = { slot: slot, entry: entryFor(slot), packer: G.lz.packer(G.lz.toAscii(S.serialize())),
+thumb: opts && opts.thumb !== undefined ? opts.thumb : pictureNow(), done: done || null, fast: true };
+return G.ok(0, { pending: true });
+},
+/** The slot a save being compressed in the background goes to (toSlotSoon, the autosave), or null. */
+pending: function () { return job ? job.slot : null; },
+/** Compression time a frame for a save the player waits on (toSlotSoon). */
+fastMs: 10,
+/**
      * Set by the UI: returns a preview picture of the game as it is now (a
      * data URL string) or null. Asked for by every save that is not handed
      * one (autosaves, the quick save). Headless: none.
@@ -4803,6 +4843,18 @@ S.flush();
 var data = G.platform.storage.get(PREFIX + slot);
 if (!data) return G.fail('save.err.missing');
 return S.load(data);
+},
+/**
+     * The first half of fromSlot: the slot's text, uncompressed (what load()
+     * takes), or null when there is no such slot. A UI calls load() with it
+     * in a task of its own, so that neither half makes one long frame.
+     */
+slotText: function (slot) {
+S.flush();
+var data = G.platform.storage.get(PREFIX + slot);
+if (!data) return null;
+if (data.slice(0, ZTAG.length) !== ZTAG) return data;
+try { return G.lz.unpackJson(data.slice(ZTAG.length)); } catch (e) { return data; }       // (load() says why)
 },
 hasSlot: function (slot) { S.flush(); return G.platform.storage.get(PREFIX + slot) !== null; },
 deleteSlot: function (slot) {
@@ -4837,6 +4889,7 @@ background: false,
 /** Work on a pending background autosave for about `ms`. @returns {boolean} still busy */
 pump: function (ms) {
 if (!job) return false;
+if (job.fast && ms < S.fastMs) ms = S.fastMs;
 var now = G.platform.now, t0 = now();
 do {
 if (job.packer.step(16384)) { finishJob(); return false; }
@@ -4905,7 +4958,7 @@ function finishJob() {
 var j = job;
 job = null;
 var r = commit(j.slot, ZTAG + j.packer.result(), j.entry, j.thumb);
-if (!r.ok) G.platform.log('warn', 'autosave failed: ' + r.err);
+if (j.done) { try { j.done(r); } catch (e) { G.reportError(e, 'save.done'); } } else if (!r.ok) G.platform.log('warn', 'autosave failed: ' + r.err);
 }
 
 
@@ -6364,7 +6417,8 @@ function itemEl(x, y, z, id) {
 var el = at(x, y, z);
 return el && el.item === id ? el : null;
 }
-function repaint(x, y) { M.changed(x, y, x, y, false, true); }
+/** The path element here looks different (litter, a bin's fill, a smashed or mended item): nothing else changed. */
+function repaint(x, y) { M.changed(x, y, x, y, false, true, true); }
 /** Item id on the path at (x, y, z), or null. */
 P.itemAt = function (x, y, z) { var el = at(x, y, z); return el && el.item ? el.item : null; };
 /** Free seats (0..2) of the bench here; 0 when there is none or it is broken. */
@@ -7918,23 +7972,39 @@ tileScore[i] = s;
 tileValue[i] = v;
 tileMark[i] = mark;
 }
+
+
+
+
+
+
+var runScore = [], runValue = [], runCount = [], runMarks = [];
 function refresh() {
 if (!dirtyAll && !dirty) return;
-var W = M.W, H = M.H, x, y;
+var W = M.W, H = M.H, x, y, w1 = W + 1;
 if (dirtyAll || tileScore.length !== W * H) {
 tileScore = new Array(W * H);
 tileValue = new Array(W * H);
 tileMark = new Array(W * H);
+integ = new Float64Array(w1 * (H + 1));
+runScore = new Array(H + 1); runValue = new Array(H + 1); runCount = new Array(H + 1); runMarks = new Array(H + 1);
+runScore[0] = 0; runValue[0] = 0; runCount[0] = 0; runMarks[0] = 0;
 dirty = { x0: 0, y0: 0, x1: W - 1, y1: H - 1 };
 }
+var from = H, all = dirty.x0 <= 0 && dirty.y0 <= 0 && dirty.x1 >= W - 1 && dirty.y1 >= H - 1;
 for (y = Math.max(0, dirty.y0); y <= Math.min(H - 1, dirty.y1); y++) {
-for (x = Math.max(0, dirty.x0); x <= Math.min(W - 1, dirty.x1); x++) recalcTile(x, y);
+for (x = Math.max(0, dirty.x0); x <= Math.min(W - 1, dirty.x1); x++) {
+var t = y * W + x, s0 = tileScore[t], v0 = tileValue[t], m0 = tileMark[t];
+recalcTile(x, y);
+if (y < from && (!Object.is(s0, tileScore[t]) || !Object.is(v0, tileValue[t]) || m0 !== tileMark[t])) from = y;
 }
-var w1 = W + 1, score = 0, value = 0, count = 0, marks = 0;
-integ = new Array(w1 * (H + 1));
-for (x = 0; x <= W; x++) integ[x] = 0;
-for (y = 0; y < H; y++) {
+}
+if (all) from = 0;
+if (from >= H) { dirty = null; dirtyAll = false; return; }
+var score = runScore[from], value = runValue[from], count = runCount[from], marks = runMarks[from];
+for (y = from; y < H; y++) {
 var row = 0;
+runScore[y] = score; runValue[y] = value; runCount[y] = count; runMarks[y] = marks;
 integ[(y + 1) * w1] = 0;
 for (x = 0; x < W; x++) {
 var i = y * W + x;
@@ -7946,6 +8016,7 @@ marks |= tileMark[i];
 }
 score += row;
 }
+runScore[H] = score; runValue[H] = value; runCount[H] = count; runMarks[H] = marks;
 totals = { count: count, score: score, value: Math.round(value), landmarks: (marks & 1) + ((marks >> 1) & 1) + ((marks >> 2) & 1) };
 dirty = null;
 dirtyAll = false;
@@ -10135,7 +10206,8 @@ if (q.queue.length > cap) R.kickQueue(q, cap ? 'queueShort' : 'noAccess', cap);
 }
 
 var queuesStale = false;         // derived: the map changed since the queues were last checked
-G.events.on('mapChanged', function () { mapVer++; queuesStale = true; });
+
+G.events.on('mapChanged', function (e) { if (!e || !e.look) mapVer++; queuesStale = true; });
 G.news.registerFocus('ride', function (f) {
 var ride = byId[f.id];
 return ride ? R.centre(ride) : null;
@@ -14697,6 +14769,7 @@ zh: {
 
 
 
+
 (function () {
 'use strict';
 var G = globalThis.G, M = G.map, C = G.C, U = G.util, DX = G.DX, DY = G.DY;
@@ -14782,9 +14855,90 @@ g.look = look;
 }
 
 
+
+
+
+
+
+
+
+
+
+var LATE = ['sg', 'ate', 'vd', 'wp', 'wh', 'ph', 'hm', 'lw', 'hl', 'hi', 'ho', 'nx', 'nv', 'ni', 'name'];
+var LATE_CH = Object.create(null);
+for (var li = 0; li < LATE.length; li++) LATE_CH[LATE[li]] = String.fromCharCode(97 + li);
+function Guest() { Object.defineProperty(this, 'lt', { value: '', writable: true }); }
+Object.defineProperty(Guest.prototype, 'toJSON', {
+value: function () {
+var lt = this.lt, i, k;
+for (i = 1; i < lt.length; i++) if (lt.charCodeAt(i) < lt.charCodeAt(i - 1)) break;
+if (i >= lt.length) return this;               // (set in the order of LATE: as the object lists them)
+var out = {}, keys = Object.keys(this);
+for (i = 0; i < keys.length; i++) if (!LATE_CH[keys[i]]) out[keys[i]] = this[keys[i]];
+for (i = 0; i < lt.length; i++) { k = LATE[lt.charCodeAt(i) - 97]; out[k] = this[k]; }
+return out;
+},
+});
+/** Give the guest late field k (LATE) the value v. */
+function put(g, k, v) {
+var lt = g.lt;
+if (lt === undefined) { g[k] = v; return; }      // (a guest kept as he was read, see adopt)
+if (lt.indexOf(LATE_CH[k]) < 0) g.lt = lt + LATE_CH[k];
+g[k] = v;
+}
+/** Clear late field k. */
+function drop(g, k) {
+var lt = g.lt;
+if (lt === undefined) { delete g[k]; return; }
+var i = lt.indexOf(LATE_CH[k]);
+if (i >= 0) g.lt = lt.slice(0, i) + lt.slice(i + 1);
+if (g[k] !== undefined) g[k] = undefined;       // (also when it was set behind put's back: a test)
+}
+/** The late fields, all unset, after the others (by name: see copyFields). */
+function lateFields(g) {
+g.sg = undefined; g.ate = undefined; g.vd = undefined; g.wp = undefined; g.wh = undefined; g.ph = undefined; g.hm = undefined;
+g.lw = undefined; g.hl = undefined; g.hi = undefined; g.ho = undefined; g.nx = undefined; g.nv = undefined; g.ni = undefined;
+g.name = undefined;
+}
+/**
+   * The fields of a guest other than the late ones, copied in the order create() makes them (one
+   * by one by name: an object given fields through g[key] becomes a slow dictionary in V8).
+   */
+function copyFields(g, o) {
+g.id = o.id; g.num = o.num; g.x = o.x; g.y = o.y; g.z = o.z; g.dir = o.dir; g.vx = o.vx; g.vy = o.vy;
+g.n = o.n; g.m = o.m; g.gx = o.gx; g.gy = o.gy; g.zm = o.zm; g.za = o.za; g.ze = o.ze; g.zb = o.zb;
+g.tx = o.tx; g.ty = o.ty; g.tz = o.tz; g.lane = o.lane; g.off = o.off; g.speed = o.speed; g.look = o.look;
+g.s = o.s; g.tg = o.tg; g.it = o.it; g.w = o.w; g.t = o.t; g.tk = o.tk; g.in = o.in; g.cash = o.cash;
+g.c0 = o.c0; g.hap = o.hap; g.en = o.en; g.hun = o.hun; g.thi = o.thi; g.bat = o.bat; g.nau = o.nau;
+g.p0 = o.p0; g.p1 = o.p1; g.tol = o.tol; g.pt = o.pt; g.stay = o.stay; g.t0 = o.t0; g.sp = o.sp;
+g.rd = o.rd; g.nr = o.nr; g.fav = o.fav; g.fs = o.fs; g.kn = o.kn; g.inv = o.inv; g.th = o.th;
+g.lo = o.lo; g.nc = o.nc; g.dg = o.dg; g.ch = o.ch; g.dt = o.dt; g.q = o.q; g.qi = o.qi; g.qv = o.qv;
+g.seat = o.seat; g.lp = o.lp; g.lf = o.lf; g.wm = o.wm; g.wi = o.wi; g.wt = o.wt; g.rs = o.rs;
+return g;
+}
+var FIELDS = Object.keys(copyFields(new Guest(), {}));
+/**
+   * A guest read from a save as a Guest that saves the same. One whose fields are not those of
+   * create() in its order followed by late ones (a save of an older build) stays as it was read.
+   */
+function adopt(o) {
+if (o instanceof Guest) return o;
+var keys = Object.keys(o), lt = '', i, k, n = keys.length;
+while (n > 0 && LATE_CH[keys[n - 1]]) lt = LATE_CH[keys[--n]] + lt;
+if (n !== FIELDS.length) return o;
+for (i = 0; i < n; i++) if (keys[i] !== FIELDS[i]) return o;
+var g = copyFields(new Guest(), o);
+lateFields(g);
+for (i = 0; i < lt.length; i++) { k = LATE[lt.charCodeAt(i) - 97]; g[k] = o[k]; }
+g.lt = lt;
+return g;
+}
+
+
 function create() {
-var st = state(), cfg = st.cfg, rng = G.rng;
-var g = Wk.vary(Wk.init({ id: G.newId(), num: ++st.num }), rng);
+var st = state(), cfg = st.cfg, rng = G.rng, g = new Guest();
+g.id = G.newId(); g.num = ++st.num;
+g = Wk.vary(Wk.init(g), rng);
 g.look = L.random(rng);
 g.s = ST.ARRIVE; g.tg = 0; g.it = ''; g.w = 0; g.t = tickNow; g.tk = 0; g.in = 0;
 g.cash = Math.round((cfg.cashMin + rng.float() * (cfg.cashMax - cfg.cashMin)) / 10) * 10;
@@ -14807,6 +14961,7 @@ g.lo = 0; g.nc = 0; g.dg = -999; g.ch = 0; g.dt = 0;
 g.q = 0; g.qi = 0; g.qv = 0; g.seat = -1; g.lp = 0;
 g.lf = tickNow; g.wm = 0;
 g.wi = ''; g.wt = NEVER; g.rs = 0;
+lateFields(g);
 return g;
 }
 function add(g) {
@@ -14944,7 +15099,7 @@ say(g, 'lost');
 tot.why.lost = (tot.why.lost || 0) + 1;
 if (G.park.noteVisit) G.park.noteVisit(0);
 }
-g.lw = 1;
+put(g, 'lw', 1);
 g.lo = Math.max(g.lo, STUCK);
 g.w = tickNow + WAIT_OUT + (g.id & 31);
 Wk.stop(g);
@@ -15163,7 +15318,7 @@ function headFor(g, ride, via, qi, qo) {
 
 if (via) takeLine(g, via, qi, qo, ride.id, '');
 else {
-if (g.nx) { delete g.nx; delete g.nv; delete g.ni; }
+if (g.nx) { drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni'); }
 
 var a = facts[ride.id], tp = a && a.tp, q = ride;
 if (tp && tp.ins.length > 1) {
@@ -15175,8 +15330,8 @@ goBoard(g, ride, q, null);
 /** Walk to platform q of a ride (the ride itself or one of its halts) to board there; qo: where he gets off (null: wherever the ride puts him). */
 function goBoard(g, ride, q, qo) {
 var st = state(), w = st.way || (st.way = {});
-if (q && q !== ride) g.hi = q.id; else if (g.hi) delete g.hi;
-if (qo) g.ho = qo.id; else if (g.ho) delete g.ho;
+if (q && q !== ride) put(g, 'hi', q.id); else if (g.hi) drop(g, 'hi');
+if (qo) put(g, 'ho', qo.id); else if (g.ho) drop(g, 'ho');
 g.s = ST.GORIDE; g.tg = ride.id; g.t = tickNow;
 w[q ? q.id : ride.id] = (w[q ? q.id : ride.id] || 0) + 1;
 }
@@ -15185,8 +15340,8 @@ w[q ? q.id : ride.id] = (w[q ? q.id : ride.id] || 0) + 1;
    * a goal: a ride or a stall (its id; item: what he wants to buy there) or the way home (HOME).
    */
 function takeLine(g, line, qi, qo, goal, item) {
-g.nx = goal; g.nv = line.id;
-if (item) g.ni = item; else if (g.ni) delete g.ni;
+put(g, 'nx', goal); put(g, 'nv', line.id);
+if (item) put(g, 'ni', item); else if (g.ni) drop(g, 'ni');
 goBoard(g, line, qi, qo);
 }
 var HOME = -1;               // g.nx of a guest who takes a line to the park gate
@@ -15281,7 +15436,7 @@ return best;
    * be anywhere on that journey: whatever interrupts it, he goes on leaving on foot).
    */
 function lineHome(g) {
-g.hm = 1;
+put(g, 'hm', 1);
 var gate = P.entrances()[0];
 if (!gate || !lines.length || g.nau > UNEASY) return false;
 var far = Math.abs(gate.x + 0.5 - g.x) + Math.abs(gate.y + 0.5 - g.y);
@@ -15383,12 +15538,12 @@ else if (joy < 1) say(g, 'poor', ride.id);
 else if (i < 3 && ((R.def(ride) || {}).height || 0) >= VIEW_H) say(g, 'rideView', ride.id);
 else if (joy < 4 && tickNow - g.t < SHORT_RIDE) say(g, 'rideShort', ride.id);
 
-if (joy > 9 && queasy <= 25 && !g.inv.plush && G.rng.chance(PLUSH_WISH)) g.wp = tickNow;
+if (joy > 9 && queasy <= 25 && !g.inv.plush && G.rng.chance(PLUSH_WISH)) put(g, 'wp', tickNow);
 else if (joy > TREAT_JOY && g.nau < UNEASY && treats.length && !g.wi && tickNow - g.wt >= TREAT_REST && G.rng.chance(TREAT_RIDE)) fancy(g, 'sweet');
 
 if (g.inv.bal && i >= BALLOON_RIDE && G.rng.chance(BALLOON_GONE)) { delete g.inv.bal; refreshLook(g); mood(g, -1); say(g, 'balloonGone', ride.id); }
 if (g.ph === ride.id) buyPhoto(g, ride, e);
-delete g.ph;
+drop(g, 'ph');
 g.rd.push(ride.id);
 if (g.rd.length > RIDES_KEPT) g.rd.shift();
 g.nr++;
@@ -15406,7 +15561,7 @@ if (tid !== ride.id && g.rd.indexOf(tid) < 0 && suits(g, ta)) { learn(g, tid); b
 
 if (g.nx) {
 var home = g.nx === HOME, item = g.ni, goal = g.nv === ride.id && !home ? R.get(g.nx) : null, fa = goal ? facts[goal.id] : null;
-delete g.nx; delete g.nv; delete g.ni;
+drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni');
 if (home) { count('hops'); count('hopsHome'); g.s = ST.LEAVE; g.tg = 0; g.w = 0; }
 else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist('ride:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
 count('hops');
@@ -15485,7 +15640,7 @@ G.events.on('ridePhoto', function (ride, info) {
 if (!active() || !info || !info.guests) return;
 for (var i = 0; i < info.guests.length; i++) {
 var g = byId[info.guests[i]];
-if (g && g.s === ST.RIDE) g.ph = ride.id;
+if (g && g.s === ST.RIDE) put(g, 'ph', ride.id);
 }
 });
 
@@ -15529,7 +15684,7 @@ g.s = ST.WALK; g.tk = tickNow + 20; g.w = 0;
 if (info.reason === 'done') { afterRide(g, ride, info); return; }
 
 var shut = info.reason === 'closed' || info.reason === 'demolished';
-delete g.ph;
+drop(g, 'ph');
 refundRide(g, ride);
 mood(g, shut ? -2 : -4);
 say(g, shut ? 'rideShut' : ride.broken && DOORS[ride.broken.kind] ? 'rideDoors' : 'rideBroke', ride.id);
@@ -15646,7 +15801,7 @@ g.dir = U.opp(shop.dir);
 g.s = ST.BUY; g.w = tickNow + 24; g.tg = shop.id; g.it = id;
 if (it.kind === 'food' || it.kind === 'drink') {
 inv.f = id; inv.ft = sale.time || 100;
-if (it.kind === 'food' && !it.treat) g.ate = tickNow;      // (a sweet is no meal)
+if (it.kind === 'food' && !it.treat) put(g, 'ate', tickNow);      // (a sweet is no meal)
 if (ef.happiness) mood(g, ef.happiness);
 } else if (it.kind === 'service') {
 if (ef.cash) { g.cash += ef.cash; g.c0 += ef.cash; g.nc = 0; g.w = tickNow + (sale.time || 60); }
@@ -15658,7 +15813,7 @@ else if (c === 'umbrella') inv.umb = 1;
 else if (c === 'map') { inv.map = 1; g.lo = 0; say(g, 'gotMap'); }
 else if (c === 'hat') inv.hat = 1;
 else if (c) inv[c] = (inv[c] | 0) + 1;
-if (c === 'plush') delete g.wp;
+if (c === 'plush') drop(g, 'wp');
 
 if (c === 'tshirt' && L.withShirt) g.look = L.withShirt(g.look, L.shirtNear(shop.colors && shop.colors[0]));
 if (ef.happiness) mood(g, ef.happiness);
@@ -15702,7 +15857,7 @@ var inv = g.inv, it = S.item(inv.f);
 delete inv.f; delete inv.ft;
 if (it) {
 applyEffects(g, it.effects, true);
-if (it.kind === 'food' && !it.treat) g.ate = tickNow;   // a full stomach for a while (afterRide)
+if (it.kind === 'food' && !it.treat) put(g, 'ate', tickNow);   // a full stomach for a while (afterRide)
 if (it.litter) inv.tr = 10 + (g.id & 15);
 }
 refreshLook(g);
@@ -15815,15 +15970,15 @@ if (rain > 0.15 && !inv.umb && (g.id + (tickNow >> 7)) % 3 === 0 && seek(g, 'umb
 
 
 if (g.wp) {
-if (tickNow - g.wp > WISH || g.cash < 2 * S.priceOfItem('plush')) delete g.wp;
-else { r = seek(g, 'plush', 1.3); if (r === 1) return true; if (r < 0) delete g.wp; }
+if (tickNow - g.wp > WISH || g.cash < 2 * S.priceOfItem('plush')) drop(g, 'wp');
+else { r = seek(g, 'plush', 1.3); if (r === 1) return true; if (r < 0) drop(g, 'wp'); }
 }
 if (!g.wi) whim(g);
 
 if (sun && !inv.hat && g.id % 3 === 0 && g.hap > 40 && g.cash >= 2 * S.priceOfItem('hat') && !(tickNow - g.wh < WISH) && (g.id + (tickNow >> 7)) % 4 === 0) {
 r = seek(g, 'hat', 1.2);
 if (r === 1) return true;
-g.wh = tickNow;
+put(g, 'wh', tickNow);
 }
 return false;
 }
@@ -15891,7 +16046,7 @@ if (a && g.rd.indexOf(ids[i]) < 0 && suits(g, a) && learn(g, ids[i]) && !told) t
 }
 if (told) say(g, 'signed', told);
 if (g.lo > 0) g.lo = 0;
-g.sg = tickNow;
+put(g, 'sg', tickNow);
 }
 function passBy(g, ids) {
 for (var k = 0; k < ids.length; k++) {
@@ -16209,7 +16364,7 @@ if (fedUp(g) && (g.s === ST.WALK || g.s === ST.LEAVE)) p += VANDAL_DIRTY;
 var full = (agg.n || 0) / CROWDED;
 if ((g.id & 7) === 0) p = Math.max(p, ROWDY * Math.min(ROWDY_MOST, full * full));
 if (!G.rng.chance(p)) return;
-if (G.staff && typeof G.staff.guardNear === 'function' && G.staff.guardNear(g.x, g.y, GUARD_SIGHT)) { g.vd = tickNow; count('deterred'); return; }
+if (G.staff && typeof G.staff.guardNear === 'function' && G.staff.guardNear(g.x, g.y, GUARD_SIGHT)) { put(g, 'vd', tickNow); count('deterred'); return; }
 if (P.breakItem(g.tx, g.ty, g.tz)) {
 say(g, 'vandal');
 state().tot.vandalism++;
@@ -16670,7 +16825,7 @@ THOUGHTS: THOUGHTS, THOUGHT_GAP: THOUGHT_GAP,
 function putBack(g) {
 if (!Wk.placeOnPath(g, g.tx, g.ty, g.tz < 0 ? undefined : g.tz, g.dir)) Wk.placeFree(g, g.x, g.y);
 g.s = g.hl ? ST.LEAVE : ST.WALK;
-delete g.hl;
+drop(g, 'hl');
 }
 
 /** Rename: {id, name} (empty name: back to the default). */
@@ -16679,7 +16834,7 @@ category: 'misc',
 check: function (a) { return byId[a.id] ? G.ok(0) : G.fail('guest.err.gone'); },
 apply: function (a) {
 var g = byId[a.id], name = String(a.name || '').trim().slice(0, 32);
-if (name) g.name = name; else delete g.name;
+if (name) put(g, 'name', name); else drop(g, 'name');
 },
 });
 /** Pick a guest up: {id}. He leaves his queue or bench and is hidden until dropped. */
@@ -16695,7 +16850,7 @@ apply: function (a) {
 var g = byId[a.id];
 release(g);
 Wk.stop(g);
-if (g.s === ST.LEAVE) g.hl = 1;         // on his way home: he still is when he is put down
+if (g.s === ST.LEAVE) put(g, 'hl', 1);         // on his way home: he still is when he is put down
 g.s = ST.HELD; g.tg = 0; g.w = 0;
 },
 });
@@ -16715,7 +16870,7 @@ return G.ok(0, { z: el.z });
 },
 apply: function (a, r) {
 var g = byId[a.id];
-if (r.back) putBack(g); else { Wk.placeOnPath(g, a.x, a.y, r.z); g.s = g.hl ? ST.LEAVE : ST.WALK; delete g.hl; }
+if (r.back) putBack(g); else { Wk.placeOnPath(g, a.x, a.y, r.z); g.s = g.hl ? ST.LEAVE : ST.WALK; drop(g, 'hl'); }
 g.tk = tickNow + 30; g.lo = 0;
 },
 where: function () { return null; },
@@ -16778,13 +16933,14 @@ var list = state.guests.list;
 byId = {};
 tickNow = state.clock ? state.clock.tick : 0;
 for (var i = 0; i < list.length; i++) {
-byId[list[i].id] = list[i];
 if (list[i].s === ST.HELD) putBack(list[i]);          // the hand that held him is not saved
 if (list[i].lf === undefined) { list[i].lf = tickNow; list[i].wm = list[i].s === ST.LEAVE ? 1 : 0; }      // a save from before boredom and word of mouth
 if (list[i].wi === undefined) { list[i].wi = ''; list[i].wt = NEVER; }
 if (list[i].rs === undefined) list[i].rs = 0;         // ... from before a visit ended for a reason      // ... from before treats were wished for
 if (!list[i].kn) list[i].kn = [];                     // ... from before guests knew of rides out of sight
 if (list[i].dt === undefined) list[i].dt = 0;         // ... from before dirt was counted (module version 1)
+list[i] = adopt(list[i]);
+byId[list[i].id] = list[i];
 }
 crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; stale = true; anyGone = false;
 if (state.guests.sv && !unpackSurvey(state.guests.sv)) delete state.guests.sv;     // (stale stays true: surveyed on the next tick)
@@ -22818,16 +22974,29 @@ var shadeCache = {};
    * Brightness-adjusted colour. f < 1 darkens (multiplies), f > 1 lightens
    * towards white. Cached per (colour, f rounded to 1/64).
    */
+
+var shadeArr = new Map();
 X.shade = function (hex, f) {
-var q = Math.round(f * 64), key = hex + q, s = shadeCache[key];
+var q = Math.round(f * 64), arr, s;
+if (q >= 0 && q < 512) {
+arr = shadeArr.get(hex);
+if (arr === undefined) { if (shadeArr.size > 8192) shadeArr.clear(); shadeArr.set(hex, arr = []); }
+s = arr[q];
+if (s !== undefined) return s;
+return (arr[q] = shadeOf(hex, q));
+}
+return shadeOf(hex, q);
+};
+function shadeOf(hex, q) {
+var key = hex + q, s = shadeCache[key];
 if (s) return s;
 var c = X.rgb(hex), r, g, b;
-f = q / 64;
+var f = q / 64;
 if (f <= 1) { r = c[0] * f; g = c[1] * f; b = c[2] * f; }
 else { var t = Math.min(1, f - 1); r = c[0] + (255 - c[0]) * t; g = c[1] + (255 - c[1]) * t; b = c[2] + (255 - c[2]) * t; }
 s = shadeCache[key] = X.hex(r, g, b);
 return s;
-};
+}
 /** Linear blend of two hex colours. */
 X.mix = function (a, b, t) {
 var p = X.rgb(a), q = X.rgb(b);
@@ -22901,8 +23070,11 @@ var spare = [], spareAt = 0, SPARE_MAX = 40;
 function retire(cv) { if (spare.length < SPARE_MAX && spare.indexOf(cv) < 0) { spare.push(cv); spareAt = frameNo; } }
 var budgeted = false, inlineLeft = 0, queue = [];   // see SP.ready
 
-function atlasFor(k) {
-return atlases[k] || (atlases[k] = { k: k, pages: [], live: [], bytes: 0, used: frameNo, packedAt: -1e9, made: 0, madeAt: 0, quiet: 0, gap: PACK_GAP, moving: null });
+
+
+function atlasFor(k, tag) {
+var id = tag ? tag + k : k;
+return atlases[id] || (atlases[id] = { k: k, pages: [], live: [], bytes: 0, used: frameNo, packedAt: -1e9, made: 0, madeAt: 0, quiet: 0, gap: PACK_GAP, moving: null });
 }
 
 function alloc(at, w, h, from) {
@@ -23080,10 +23252,32 @@ s.spec = spec;
 return s;
 }
 
+
+
+
+
+
+var makeFrame = -1, makeSpent = 0;
+function makeLeft() {
+if (makeFrame !== frameNo) { makeFrame = frameNo; makeSpent = 0; }
+return makeSpent < SP.makeMs;
+}
+function resolveLazy(s) {
+var make = s.lazy, t0 = G.platform.now();
+s.lazy = null;
+sizeInto(s, make(), s.k);
+if (budgeted) makeSpent += G.platform.now() - t0;
+SP.lazyMade++;
+}
+
 function rasterInto(s) {
+if (s.lazy) resolveLazy(s);
 var spec = s.spec, k = s.k, cw = s.sw, ch = s.sh;
+
+
+if (spec.deps) for (var n = 0; n < spec.deps.length; n++) if (!spec.deps[n].img) rasterInto(spec.deps[n]);
 var axd = Math.round(s.ax * k), ayd = Math.round(s.ay * k);
-var at = atlasFor(k), slot;
+var at = atlasFor(k, spec.deps ? 'c' : ''), slot;
 if (cw > BIG_SPRITE || ch > BIG_SPRITE) {
 makeRoom(cw * ch * 4, at);
 var cv = makeCanvas(cw, ch);
@@ -23111,7 +23305,7 @@ SP.built++;
 return s;
 }
 function newSprite(key) {
-return { img: null, sx: 0, sy: 0, sw: 0, sh: 0, k: 1, w: 0, h: 0, ax: 0, ay: 0, key: key, spec: null, used: 0, want: -1, queued: false, big: false, made: false, inLive: false };
+return { img: null, sx: 0, sy: 0, sw: 0, sh: 0, k: 1, w: 0, h: 0, ax: 0, ay: 0, key: key, spec: null, lazy: null, used: 0, want: -1, queued: false, big: false, made: false, inLive: false, cid: 0 };
 }
 /**
    * Rasterise a sprite spec at scale k without caching it.
@@ -23134,6 +23328,18 @@ n++;
 }
 queue.splice(0, i);
 return queue.length;
+}
+
+
+var cidNext = 0;
+function composeDraw(c) {
+
+var m = c.getTransform(), spec = this, deps = spec.deps;
+c.setTransform(1, 0, 0, 1, m.e, m.f);
+for (var n = 0; n < deps.length; n++) {
+var p = deps[n];
+if (p.img) c.drawImage(p.img, p.sx, p.sy, p.sw, p.sh, spec.dx[n] - Math.round(p.ax * p.k), spec.dy[n] - Math.round(p.ay * p.k), p.sw, p.sh);
+}
 }
 
 var SP = G.sprites = {
@@ -23160,11 +23366,15 @@ get: function (key, k, make) {
 key = SP.prefix + key;
 var id = key + '@' + k, s = sprites.get(id);
 if (s) return s;
-s = sizeInto(newSprite(key), make(), k);
-
-
-if (!budgeted) rasterInto(s);
+s = newSprite(key);
 sprites.set(id, s);
+if (budgeted && !makeLeft()) { s.lazy = make; s.k = k; SP.lazyAsked++; return s; }
+var t0 = budgeted ? G.platform.now() : 0;
+sizeInto(s, make(), k);
+if (budgeted) makeSpent += G.platform.now() - t0;
+
+
+else rasterInto(s);
 return s;
 },
 /** Re-rasterise a sprite whose pixels were dropped, now. */
@@ -23185,6 +23395,10 @@ restore: function (s) { return rasterInto(s); },
      */
 ready: function (s) {
 if (s.img) return true;
+if (s.lazy) {
+if (budgeted && !makeLeft()) return false;
+resolveLazy(s);
+}
 if (!budgeted || (inlineLeft > 0 && !queue.length)) { inlineLeft--; rasterInto(s); return true; }
 s.want = frameNo;
 if (!s.queued) { s.queued = true; queue.push(s); }
@@ -23254,6 +23468,10 @@ return makeQueued(ms, max, frameNo);
 areaMax: 1500000,
 /** false: no stand-ins from other scales (a missing sprite is not drawn). */
 useAlt: true,
+/** ms of sprite specs (make()) a budgeted frame runs before get() hands out lazy sprites. */
+makeMs: 6,
+/** Lazy sprites handed out, and resolved, since the start (counters for measurements). */
+lazyAsked: 0, lazyMade: 0,
 /** Sprites made at once per budgeted frame before the queue takes over. */
 inline: 2,
 /** Sprites rasterised since the start (a counter for measurements). */
@@ -23289,7 +23507,7 @@ sprites.forEach(function (s, id) { var at = id.indexOf(':') + 1; if (id.indexOf(
 prefix: 'flat:',
 count: function () { return sprites.size; },
 /** Mark scale k as in use this frame (keeps its atlas from being dropped). */
-touch: function (k) { var at = atlases[k]; if (at) at.used = frameNo; },
+touch: function (k) { var at = atlases[k]; if (at) at.used = frameNo; at = atlases['c' + k]; if (at) at.used = frameNo; },
 /**
      * Advance the cache clock; called once per rendered frame. Every few
      * seconds the pixels of scales no view has drawn for about half a minute
@@ -23325,6 +23543,30 @@ for (var id in atlases) { if (atlases[id].bytes) scales++; pages += atlases[id].
 return { sprites: sprites.size, pages: pages, scales: scales, bytes: totalBytes };
 },
 raster: raster,
+/** A number of its own for sprite s (keys of composites). */
+cid: function (s) { return s.cid || (s.cid = ++cidNext); },
+/**
+     * One sprite made of `parts` (sprites of scale k, drawn in that order),
+     * part n with its anchor dx[n], dy[n] DEVICE px from the composite's
+     * anchor: blitted at a position, it shows exactly what the parts blitted
+     * one by one at their own positions would show (each part keeps its own
+     * whole-pixel offset), in one draw call. Not cached by key: the caller
+     * keeps it (it is an ordinary handle otherwise: ready / alt / blit).
+     */
+compose: function (parts, dx, dy, k) {
+var L = 1e9, T = 1e9, Rr = -1e9, B = -1e9, n, p, x, y;
+for (n = 0; n < parts.length; n++) {
+p = parts[n];
+x = dx[n] - Math.round(p.ax * k); y = dy[n] - Math.round(p.ay * k);
+if (x < L) L = x; if (y < T) T = y;
+if (x + p.sw > Rr) Rr = x + p.sw; if (y + p.sh > B) B = y + p.sh;
+}
+var s = newSprite('');
+s.spec = { deps: parts.slice(), dx: dx.slice(0, parts.length), dy: dy.slice(0, parts.length), draw: composeDraw };
+s.sw = Rr - L; s.sh = B - T; s.k = k;
+s.w = s.sw / k; s.h = s.sh / k; s.ax = -L / k; s.ay = -T / k;
+return s;
+},
 };
 
 
@@ -23353,16 +23595,35 @@ this.rot = rot;
 /** Stroke every filled face with this colour (null = no outline). */
 this.outline = null;
 this.outlineWidth = 0.6;
+/**
+     * Cull range: with cull on, what lies wholly left of xa or right of xb
+     * (L-px, pen coordinates) is not drawn at all. For a pen drawing through
+     * a clip of that column (the moving parts of a ride, drawn once per
+     * column strip, 40-rides.ui.js): a shape the clip hides whole changes no
+     * pixel, and its path and fill cost the frame time. Keep a margin of a
+     * few L-px for strokes. Only box, poly (face, prism, cyl, cone, frustum),
+     * line, path, disc and ball cull; what is drawn on ctx directly does not.
+     */
+this.cull = false;
+this.xa = -1e9;
+this.xb = 1e9;
 }
 var P = Pen.prototype;
+/** Is the L-px column range [a, b] wholly outside the cull range? */
+P.out = function (a, b) { return this.cull && (b < this.xa || a > this.xb); };
 P.sx = function (x, y) { return I.sx(x, y, this.rot); };
 P.sy = function (x, y, z) { return I.sy(x, y, z, this.rot); };
 
 /** Fill (and optionally stroke) a 3D polygon given as [x,y,z, x,y,z, ...]. */
 P.poly = function (pts, fill, stroke, lineWidth) {
-var c = this.ctx, r = this.rot;
+var c = this.ctx, r = this.rot, i;
+if (this.cull) {
+var lo = 1e9, hi = -1e9;
+for (i = 0; i < pts.length; i += 3) { var qx = I.sx(pts[i], pts[i + 1], r); if (qx < lo) lo = qx; if (qx > hi) hi = qx; }
+if (hi < this.xa || lo > this.xb) return;
+}
 c.beginPath();
-for (var i = 0; i < pts.length; i += 3) {
+for (i = 0; i < pts.length; i += 3) {
 var px = I.sx(pts[i], pts[i + 1], r), py = I.sy(pts[i], pts[i + 1], pts[i + 2], r);
 if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
 }
@@ -23404,6 +23665,7 @@ P.box = function (x0, y0, z0, x1, y1, z1, color, opts) {
 var r = this.rot, c = this.ctx;
 var ua = I.u(x0, y0, r), ub = I.u(x1, y1, r), va = I.v(x0, y0, r), vb = I.v(x1, y1, r);
 var u0 = Math.min(ua, ub), u1 = Math.max(ua, ub), v0 = Math.min(va, vb), v1 = Math.max(va, vb);
+if (this.cull && ((u1 - v0) * 32 < this.xa || (u0 - v1) * 32 > this.xb)) return;
 var self = this;
 function quad(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, fill) {
 c.beginPath();
@@ -23490,6 +23752,7 @@ this.poly(top, X.shade(topColor || color, X.FACE_TOP));
 /** Flat-shaded ball: radius r in tiles, centred at height z. */
 P.ball = function (cx, cy, z, r, color) {
 var c = this.ctx, px = this.sx(cx, cy), py = this.sy(cx, cy, z), pr = r * 45;
+if (this.cull && (px + pr < this.xa || px - pr > this.xb)) return;
 c.beginPath(); c.arc(px, py, pr, 0, Math.PI * 2);
 c.fillStyle = X.shade(color, 0.8); c.fill();
 c.beginPath(); c.arc(px - pr * 0.18, py - pr * 0.2, pr * 0.72, 0, Math.PI * 2);
@@ -23500,6 +23763,7 @@ c.fillStyle = X.shade(color, 1.25); c.fill();
 /** Horizontal disc (ellipse on screen), radius r in tiles. */
 P.disc = function (cx, cy, z, r, fill, stroke) {
 var c = this.ctx;
+if (this.cull) { var dx = this.sx(cx, cy); if (dx + r * 45.25 < this.xa || dx - r * 45.25 > this.xb) return; }
 c.beginPath();
 c.ellipse(this.sx(cx, cy), this.sy(cx, cy, z), r * 45.25, r * 22.63, 0, 0, Math.PI * 2);
 if (fill) { c.fillStyle = fill; c.fill(); }
@@ -23510,6 +23774,7 @@ P.shadow = function (cx, cy, z, r, alpha) { this.disc(cx, cy, z, r, 'rgba(20,30,
 /** 3D line segment. */
 P.line = function (x0, y0, z0, x1, y1, z1, color, width) {
 var c = this.ctx;
+if (this.cull) { var la = this.sx(x0, y0), lb = this.sx(x1, y1); if (Math.max(la, lb) < this.xa || Math.min(la, lb) > this.xb) return; }
 c.beginPath();
 c.moveTo(this.sx(x0, y0), this.sy(x0, y0, z0));
 c.lineTo(this.sx(x1, y1), this.sy(x1, y1, z1));
@@ -23519,9 +23784,14 @@ c.stroke();
 };
 /** Polyline through [x,y,z, ...]. */
 P.path = function (pts, color, width) {
-var c = this.ctx;
+var c = this.ctx, i;
+if (this.cull) {
+var lo = 1e9, hi = -1e9;
+for (i = 0; i < pts.length; i += 3) { var qx = this.sx(pts[i], pts[i + 1]); if (qx < lo) lo = qx; if (qx > hi) hi = qx; }
+if (hi < this.xa || lo > this.xb) return;
+}
 c.beginPath();
-for (var i = 0; i < pts.length; i += 3) {
+for (i = 0; i < pts.length; i += 3) {
 var px = this.sx(pts[i], pts[i + 1]), py = this.sy(pts[i], pts[i + 1], pts[i + 2]);
 if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
 }
@@ -24095,7 +24365,9 @@ function grassState() { return !!(G.grass && G.fusion && G.fusion.on('grass')); 
 G.events.on('pref', function (name) {
 if (name === 'dev.fusionFlags' && grassState() !== grassOn) R.flushTerrain();
 });
-G.events.on('grassChanged', function (r) { if (grassOn) dirtyTiles(r.x0, r.y0, r.x1, r.y1, 10); });
+
+
+G.events.on('grassChanged', function (r) { if (grassOn) dirtyTiles(r.x0, r.y0, r.x1, r.y1, 10, true); });
 
 
 function paintWaterMask(ctx, i, ax, ay, zt, zr, zb, zl, tb, nR, nB, nwE, nB2, nL, nwS) {
@@ -24558,10 +24830,12 @@ for (var i = 0; i < n; i++) prevTop[i] = tileTop(i);
 }
 
 
-function dirtyTiles(x0, y0, x1, y1, above) {
+
+
+function dirtyTiles(x0, y0, x1, y1, above, soft) {
 var W = M.W, H = M.H, x, y, id;
 x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(W - 1, x1); y1 = Math.min(H - 1, y1);
-if ((x1 - x0 + 1) * (y1 - y0 + 1) > 800) { R.flushTerrain(); return; }
+if ((x1 - x0 + 1) * (y1 - y0 + 1) > 800) { R.flushTerrain(soft); return; }
 for (y = y0; y <= y1; y++) {
 for (x = x0; x <= x1; x++) {
 var top = tileTop(y * W + x);
@@ -24575,7 +24849,9 @@ var j0 = Math.floor((ay - top * 8 - above - 3) * k / S), j1 = Math.floor((ay + 3
 for (var cj = j0; cj <= j1; cj++) {
 for (var ci = i0; ci <= i1; ci++) {
 var c = ca.cells.get((ci + 2048) * 4096 + (cj + 2048));
-if (c) c.dirty = true;
+if (!c) continue;
+if (!soft || !c.painted) c.dirty = true;
+else if (!c.dirty) c.stale = true;
 }
 }
 }
@@ -24964,6 +25240,7 @@ next[p] = n;
 
 
 P._add = function (wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id) {
+if (this.gOn) { this._gPush(wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id); return; }
 var W = M.W, x = Math.floor(sx), y = Math.floor(sy);
 if (x < 0 || y < 0 || x >= W || y >= M.H) return;
 var rot = this.rot, u, v, su, sv;
@@ -24984,7 +25261,7 @@ if (!floorDrawers) return;
 
 
 
-var fa = su - Math.floor(su), fb = sv - Math.floor(sv), r = spr ? spr.w * 0.0078 + 0.05 : 0.2;
+var fa = su - Math.floor(su), fb = sv - Math.floor(sv), r = this.gR >= 0 ? this.gR : spr ? spr.w * 0.0078 + 0.05 : 0.2;
 if (r > 0.5) r = 0.5;
 var nearE = fa > 1 - r, nearS = fb > 1 - r;
 if (nearE || nearS) {
@@ -25011,6 +25288,226 @@ this._link(m, bi, key);
 return;
 }
 };
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+var G_MAX = 8, grpTrie = {}, grpBytes = {};
+/** Composites made of entity groups (G.render.groupStats()). */
+var grpStat = { made: 0, resets: 0, used: 0, parts: 0 };
+R.groupStats = function () { var b = 0; for (var k in grpBytes) b += grpBytes[k]; return { made: grpStat.made, resets: grpStat.resets, bytes: b, used: grpStat.used, parts: grpStat.parts }; };
+/** Pixel bytes the composites of one scale may hold before they are all let go and made again. */
+R.groupMB = 48;
+/** false: entity groups are drawn part by part (as before composites). */
+R.groups = true;
+/**
+   * The art skins whose people are grouped. Measured in live frames (busy
+   * park, full crowd): in the flat skin the groups cost more than they save
+   * (render 5.8 ms a frame against 4.6 without, 31 against 26 at a 5x CPU
+   * throttle, although composites were used 40 times as often as made); in
+   * the classic skin they save a little (38.3 against 39.3 ms at 5x).
+   */
+R.groupSkins = { classic: true };
+var grpSkin = false;          // (R.groupSkins of the active skin, read once a frame by R.frame)
+/** New composites a frame at most. */
+R.groupNewMax = 24;
+var grpFrame = -1, grpNew = 0;
+var gSpr = [], gWx = new Float64Array(G_MAX), gWy = new Float64Array(G_MAX), gWz = new Float64Array(G_MAX), gFn = [], gData = [], gKind = [], gId = [];
+var gSx = new Float64Array(G_MAX), gSy = new Float64Array(G_MAX), gSz = new Float64Array(G_MAX);
+var gDx = [0, 0, 0, 0, 0, 0, 0, 0], gDy = [0, 0, 0, 0, 0, 0, 0, 0], gCx = gDx.slice(), gCy = gDx.slice(), gList = [];
+P.gOn = false; P.gN = 0; P.gR = -1;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+G.prefs.define('detail', 'auto', function (v) { return v === 'auto' || v === 'full' || v === 'low'; });
+var LD = R.lowDetail = {
+/** The cheaper picture is drawn now. */
+on: false,
+
+
+slowMs: 36, renderMs: 15, fastMs: 24, offMs: 11, armMs: 2000, holdMs: 10000,
+/** Moving average of the frame interval (ms). */
+interval: 16.7,
+/** Times it went on and off (auto) since the start. */
+switches: 0,
+since: 0, cond: 0,
+/**
+     * Renderer cost with the full crowd over the cost with the simple one
+     * (1 to 4): the cost when it went on over the cost armMs later, so that
+     * the full picture's cost can be told while the simple one is drawn.
+     */
+ratio: 0, fullMs: 0,
+/**
+     * Called by the frame loop once a frame with the time t and the interval
+     * dt since the last frame; drew: whether this frame drew the picture.
+     */
+update: function (t, dt, drew) {
+var mode = G.prefs.get('detail'), was = LD.on;
+if (mode !== 'auto') { LD.on = mode === 'low'; LD.cond = 0; }
+else {
+if (dt > 0 && dt < 500) LD.interval += (dt - LD.interval) * 0.1;
+if (!drew || !G.state || (G.ui.title && G.ui.title.visible)) { LD.cond = 0; }
+else if (!LD.on) {
+if (LD.interval > LD.slowMs && R.perf.frameMs > LD.renderMs) { if (!LD.cond) LD.cond = t; } else LD.cond = 0;
+if (LD.cond && t - LD.cond >= LD.armMs) { LD.on = true; LD.since = t; LD.cond = 0; LD.switches++; LD.fullMs = R.perf.frameMs; LD.ratio = 0; }
+} else {
+var fm = R.perf.frameMs;
+if (!LD.ratio && t - LD.since >= LD.armMs) LD.ratio = Math.max(1, Math.min(4, LD.fullMs / Math.max(0.1, fm)));
+var full = fm * (LD.ratio || 4);
+if (LD.interval < LD.fastMs || (LD.ratio && (full < LD.offMs || LD.interval + full - fm < LD.slowMs - 8))) { if (!LD.cond) LD.cond = t; } else LD.cond = 0;
+if (LD.cond && t - LD.cond >= LD.armMs && t - LD.since >= LD.holdMs) { LD.on = false; LD.cond = 0; LD.switches++; }
+}
+}
+if (LD.on !== was) G.events.emit('lowDetail', LD.on);
+},
+};
+/**
+   * A person kit's add(view, look, pose, frame, dir, x, y, z, kind, id, stride)
+   * (G.skins.resolve('peep', 'add')) wrapped so that each person is one
+   * entity group. Kept per function: providers ask for it every frame.
+   */
+
+
+
+
+
+
+var grouped = new Map(), WALK = G.peepLook ? G.peepLook.POSE.WALK : -1;
+R.groupedAdd = function (add) {
+var g = grouped.get(add);
+if (!g) {
+g = function (view, look, pose, frame, dir, x, y, z, kind, id, stride) {
+if (LD.on && view.main && G.peepGfx) return G.peepGfx.add(view, look, pose, frame, dir, x, y, z, kind, id, stride);
+if (pose === WALK || stride !== undefined || !grpSkin) return add(view, look, pose, frame, dir, x, y, z, kind, id, stride);
+
+view.beginGroup();
+try { return add(view, look, pose, frame, dir, x, y, z, kind, id, stride); } finally { view.endGroup(); }
+};
+grouped.set(add, g);
+}
+return g;
+};
+P.beginGroup = function () { if (this.gN) this._gFlush(); this.gOn = true; };
+P.endGroup = function () { this.gOn = false; if (this.gN) this._gFlush(); };
+P._gPush = function (wx, wy, wz, sx, sy, sz, spr, fn, data, kind, id) {
+var n = this.gN;
+if (n === G_MAX) { this.gOn = false; this._gFlush(); this.gOn = true; n = 0; }
+gWx[n] = wx; gWy[n] = wy; gWz[n] = wz; gSx[n] = sx; gSy[n] = sy; gSz[n] = sz;
+gSpr[n] = spr; gFn[n] = fn; gData[n] = data; gKind[n] = kind; gId[n] = id;
+this.gN = n + 1;
+};
+
+P._gEach = function (n) {
+for (var i = 0; i < n; i++) this._add(gWx[i], gWy[i], gWz[i], gSx[i], gSy[i], gSz[i], gSpr[i], gFn[i], gData[i], gKind[i], gId[i]);
+};
+P._gFlush = function () {
+var n = this.gN, i, on = this.gOn;
+this.gN = 0; this.gOn = false;
+if (n < 2 || !R.groups) { this._gEach(n); this.gOn = on; return; }
+var sx = gSx[0], sy = gSy[0], sz = gSz[0], kind = gKind[0], id = gId[0];
+for (i = 0; i < n; i++) {
+if (!gSpr[i] || gSpr[i].lazy || gFn[i] || gSx[i] !== sx || gSy[i] !== sy || gSz[i] !== sz || gKind[i] !== kind || gId[i] !== id) break;
+}
+var W = M.W;
+if (i < n || Math.floor(sx) < 0 || Math.floor(sy) < 0 || Math.floor(sx) >= W || Math.floor(sy) >= M.H) { this._gEach(n); this.gOn = on; return; }
+
+var rot = this.rot, k = this.k, u, v, lx, ly, X0 = 0, Y0 = 0, culled = 0;
+for (i = 0; i < n; i++) {
+var wx = gWx[i], wy = gWy[i];
+if (rot === 0) { u = wx; v = wy; } else if (rot === 1) { u = wy; v = -wx; } else if (rot === 2) { u = -wx; v = -wy; } else { u = -wy; v = wx; }
+lx = (u - v) * 32; ly = (u + v) * 16 - gWz[i] * 8;
+if (lx < this.vx0 || lx > this.vx1 || ly < this.vy0 || ly > this.vy1) culled++;
+
+var X = Math.round(Math.fround(lx) * k), Y = Math.round(Math.fround(ly) * k);
+if (i === 0) { X0 = X; Y0 = Y; }
+gDx[i] = X - X0; gDy[i] = Y - Y0;
+}
+if (culled === n) { this.gOn = on; return; }
+if (culled) { this._gEach(n); this.gOn = on; return; }
+var su, sv;
+if (rot === 0) { su = sx; sv = sy; } else if (rot === 1) { su = sy; sv = -sx; } else if (rot === 2) { su = -sx; sv = -sy; } else { su = -sy; sv = sx; }
+
+
+
+var key = Math.floor(sz * 0.25 + 0.01) * 1024 + su + sv, rev = Math.fround(key) > key;
+
+var r0 = -1;
+if (floorDrawers) {
+var fa = su - Math.floor(su), fb = sv - Math.floor(sv), e0 = 0;
+for (i = 0; i < n; i++) {
+var r = gSpr[i].w * 0.0078 + 0.05;
+if (r > 0.5) r = 0.5;
+var e = (fa > 1 - r ? 1 : 0) | (fb > 1 - r ? 2 : 0);
+if (i === 0) { e0 = e; r0 = r; } else if (e !== e0) { this._gEach(n); this.gOn = on; return; }
+}
+}
+
+var root = grpTrie[k] || (grpTrie[k] = new Map()), node = null, map = root, f = rev ? n - 1 : 0, ck;
+for (i = 0; i < n; i++) {
+var a = rev ? n - 1 - i : i, dx = gDx[a] - gDx[f], dy = gDy[a] - gDy[f];
+gList[i] = gSpr[a]; gCx[i] = dx; gCy[i] = dy;
+if (dx < -500 || dx > 500 || dy < -500 || dy > 500) { this._gEach(n); this.gOn = on; return; }
+ck = SPR.cid(gSpr[a]) * 1048576 + (dx + 512) * 1024 + (dy + 512);
+node = map.get(ck);
+if (!node) { node = { m: null, c: null }; map.set(ck, node); }
+if (i < n - 1) map = node.m || (node.m = new Map());
+}
+var comp = node.c;
+if (!comp) {
+
+if (grpFrame !== SPR.frame) { grpFrame = SPR.frame; grpNew = 0; }
+if (grpNew >= R.groupNewMax) { grpStat.parts++; this._gEach(n); this.gOn = on; return; }
+grpNew++;
+gList.length = n;
+comp = node.c = SPR.compose(gList, gCx, gCy, k);
+grpStat.made++;
+grpBytes[k] = (grpBytes[k] || 0) + comp.sw * comp.sh * 4;
+if (grpBytes[k] > R.groupMB * 1048576) { grpTrie[k] = null; grpBytes[k] = 0; grpStat.resets++; }
+}
+
+if (!(SPR.frame & 63)) for (i = 0; i < n; i++) gSpr[i].used = SPR.frame;
+var ready = comp.img;
+if (!ready) {
+
+for (i = 0; i < n; i++) if (!gSpr[i].img) break;
+ready = i === n && SPR.ready(comp);
+}
+if (!ready) { grpStat.parts++; this._gEach(n); this.gOn = on; return; }
+grpStat.used++;
+this.gR = r0;
+this._add(gWx[f], gWy[f], gWz[f], sx, sy, sz, comp, null, null, kind, id);
+this.gR = -1;
+this.gOn = on;
+};
+
 /**
    * Push a sprite entity for this frame (call from an entity provider).
    * @param {object} spr  sprite from view.sprite(...)
@@ -25399,6 +25896,8 @@ for (p = 0; p < providers.length; p++) {
 if (opt.hide[providers[p].category]) continue;
 this.curAlpha = opt.seeThrough[providers[p].category] ? 0.35 : 1;
 try { providers[p].fn(this); } catch (e) { G.reportError(e, 'provider:' + providers[p].id); }
+
+if (this.gOn || this.gN) { this.gOn = false; this.gN = 0; }
 }
 this.curAlpha = 1;
 stats.ents += this.eN;
@@ -25795,7 +26294,14 @@ else if (rot === 2) { vl[0] = 1 - a; vl[1] = 1 - b; } else { vl[0] = b; vl[1] = 
 return vl;
 }
 
-var pickCv = null, pickCtx = null;
+
+
+
+
+
+var pickCv = null, pickCtx = null, PICK_N = 64;
+var pkKind = new Int32Array(PICK_N), pkArg = new Array(PICK_N), pkTarget = new Array(PICK_N), pkX = new Int32Array(PICK_N), pkY = new Int32Array(PICK_N);
+var pkAx = new Float64Array(PICK_N), pkCy = new Float64Array(PICK_N), pkMask = new Array(PICK_N);
 /**
    * Topmost thing under a canvas position (CSS px): an entity, an element or
    * the terrain. Uses the entity buckets of the last drawn frame, and sees
@@ -25810,18 +26316,45 @@ o = o || {};
 var tile = this.screenToTile(px, py);
 if (!M.W) return null;
 if (!pickCtx) {
-pickCv = X.makeCanvas(1, 1);
+pickCv = X.makeCanvas(PICK_N, 1);
 pickCtx = pickCv.getContext('2d', { willReadFrequently: true });
 }
-var k = this.k, rot = this.rot, W = M.W, H = M.H, opt = R.opt;
+var k = this.k, rot = this.rot, W = M.W, H = M.H, opt = R.opt, view = this;
 var pxd = Math.floor(px * this.dpr), pyd = Math.floor(py * this.dpr);
 var lx = (pxd - this.ox) / k, ly = (pyd - this.oy) / k;
 var rg = mapRange(rot);
 var cmin = Math.max(rg.c0, Math.floor(lx / 32) - 3), cmax = Math.min(rg.c1, Math.ceil(lx / 32) + 3);
 var dmin = Math.max(rg.d0, Math.floor((ly - 48) / 16) - 1), dmax = Math.min(rg.d1, Math.ceil((ly + (M.maxTop + 8) * 8) / 16));
 if (tile) dmin = Math.max(dmin, R.tileDepth(tile.x, tile.y, rot) - 1);
-var els = M.els, stamp = this.stamp, ctx = pickCtx;
+var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0;
 var cl = opt.underground ? null : cliffInfo(rot), lists = cl && cl.count ? cl.lists : null;
+
+function test() {
+var j, n = nB;
+nB = 0;
+ctx.setTransform(1, 0, 0, 1, 0, 0);
+ctx.globalAlpha = 1;
+ctx.clearRect(0, 0, PICK_N, 1);
+for (j = 0; j < n; j++) {
+ctx.save();
+ctx.setTransform(1, 0, 0, 1, 0, 0);
+ctx.beginPath();
+ctx.rect(j, 0, 1, 1);
+ctx.clip();
+ctx.globalAlpha = 1;
+ctx.setTransform(k, 0, 0, k, view.ox - pxd + j, view.oy - pyd);
+opK[0] = pkKind[j]; opA[0] = pkArg[j];
+var mask = pkMask[j], clipped = mask && opMasked(view, mask, 0, pkAx[j], pkCy[j]);
+if (clipped) for (var m = 0; m < mask.paths.length; m++) ctx.clip(mask.paths[m]);
+floorPass = 1;
+try { runOp(view, ctx, 0, pkX[j], pkY[j], pkAx[j], pkCy[j], M.base[pkY[j] * W + pkX[j]], opt); } finally { floorPass = 0; }
+ctx.restore();
+}
+var d = ctx.getImageData(0, 0, n, 1).data, hit = null;
+for (j = 0; j < n; j++) if (d[j * 4 + 3] > 40) { hit = pkTarget[j]; break; }
+for (j = 0; j < n; j++) { pkArg[j] = null; pkTarget[j] = null; pkMask[j] = null; }
+return hit;
+}
 
 for (var pass = 0; pass < (floorDrawers ? 2 : 1); pass++) {
 for (var d = dmax; d >= dmin; d--) {
@@ -25856,25 +26389,13 @@ if (pass === 0 && kind === 0 && dr && dr.floor && groundFloor(dr, a, x, y)) cont
 target = { type: 'element', el: a, x: x, y: y, tile: tile };
 }
 if (o.filter && !o.filter(target)) continue;
-ctx.setTransform(1, 0, 0, 1, 0, 0);
-ctx.globalAlpha = 1;
-ctx.clearRect(0, 0, 1, 1);
-ctx.setTransform(k, 0, 0, k, this.ox - pxd, this.oy - pyd);
-opK[0] = kind; opA[0] = a;
-var clipped = mask && opMasked(this, mask, 0, ax, cy);
-if (clipped) {
-ctx.save();
-for (var n = 0; n < mask.paths.length; n++) ctx.clip(mask.paths[n]);
-}
-floorPass = 1;
-runOp(this, ctx, 0, x, y, ax, cy, M.base[i], opt);
-floorPass = 0;
-if (clipped) ctx.restore();
-if (ctx.getImageData(0, 0, 1, 1).data[3] > 40) return target;
+pkKind[nB] = kind; pkArg[nB] = a; pkTarget[nB] = target; pkX[nB] = x; pkY[nB] = y; pkAx[nB] = ax; pkCy[nB] = cy; pkMask[nB] = mask;
+if (++nB === PICK_N) { var hit = test(); if (hit) return hit; }
 }
 }
 }
 }
+if (nB) { var last = test(); if (last) return last; }
 return tile ? { type: 'tile', tile: tile } : null;
 };
 
@@ -25948,6 +26469,7 @@ R.frame = function () {
 var now = G.platform.now(), st = R.stats;
 R.time = now;
 R.simTime = G.state ? G.state.clock.tick + (G.sim.speed ? G.sim.alpha : 0) : 0;
+grpSkin = !!R.groupSkins[G.skins.id()];
 st.tiles = st.els = st.ents = st.cells = st.clips = st.pages = 0;
 lastPage = null;
 var built0 = SPR.built, cells0 = st.cellsRendered;
@@ -27312,7 +27834,7 @@ return c;
 }
 
 
-const stampPool = new Map(), stampStats = { stamps: 0, reused: 0, made: 0 };
+const stampPool = new Map(), stampStats = { stamps: 0, reused: 0, made: 0, kept: 0, fromKept: 0 };
 const STAMP_MAX = 96, STAMP_CLASS = 8;
 let stampN = 0;
 /**
@@ -27325,9 +27847,33 @@ let stampN = 0;
    * part (or putImageData into the atlas page) stalled every frame on the
    * copy still pending from the last draw (+1.5 ms a frame, measured).
    */
+
+
+
+
+
+const kept = new WeakMap(), keptLru = new Map(), KEPT_MAX = 256;
 function stampBuf(c, b, dx, dy, dw, dh) {
 if (!b.w || !b.h) return;
 const cw = (b.w + 16) & ~15, ch = (b.h + 16) & ~15, key = cw * 4096 + ch, now = G.sprites ? G.sprites.frame : 0;
+let kp = kept.get(b.d);
+if (kp && kp.w === b.w && kp.h === b.h) {
+if (!kp.cv && kp.seen !== now) {
+kp.cv = G.gfx.makeCanvas(cw, ch);
+const img = new ImageData(cw, ch), d32 = new Uint32Array(img.data.buffer);
+for (let y = 0; y < b.h; y++) d32.set(b.d.subarray(y * b.w, (y + 1) * b.w), y * cw);
+kp.cv.getContext('2d').putImageData(img, 0, 0, 0, 0, b.w, b.h);
+keptLru.set(kp, true);
+if (keptLru.size > KEPT_MAX) { const old = keptLru.keys().next().value; keptLru.delete(old); old.cv = null; }
+stampStats.kept++;
+}
+if (kp.cv) {
+keptLru.delete(kp); keptLru.set(kp, true);
+stampStats.stamps++; stampStats.fromKept++;
+c.drawImage(kp.cv, 0, 0, b.w, b.h, dx, dy, dw, dh);
+return;
+}
+} else kept.set(b.d, kp = { w: b.w, h: b.h, cv: null, seen: now });
 let list = stampPool.get(key), e = null;
 if (!list) stampPool.set(key, list = []);
 for (let n = 0; n < list.length; n++) if (now - list[n].at >= 2) { e = list[n]; break; }
@@ -27372,6 +27918,305 @@ b.ell(cx, cy, rx, ry, (x, y) => (b.get(x, y) ? 0 : c));
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const MW = 32, MH = 16;
+const B4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const bay = (u, w) => (B4[((w & 3) << 2) | (u & 3)] + 0.5) / 16;
+const ph = (u, w, s) => hn(((u % MW) + MW) % MW, ((w % MH) + MH) % MH, s);
+
+function pn(u, w, s, c) {
+const nx = MW / c, ny = MH / c, x = u / c, y = w / c, xi = Math.floor(x), yi = Math.floor(y);
+const fx = x - xi, fy = y - yi, sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+const g = (i, j) => hn(((i % nx) + nx) % nx, ((j % ny) + ny) % ny, s);
+const a = g(xi, yi), b = g(xi + 1, yi), cc = g(xi, yi + 1), d = g(xi + 1, yi + 1);
+return a + (b - a) * sx + (cc - a) * sy + (a - b - cc + d) * sx * sy;
+}
+
+const q3 = (v, u, w) => { const t = v + (bay(u, w) - 0.5) * 0.9; return t > 0.55 ? 1 : t < -0.55 ? -1 : 0; };
+
+function cells(u, w, c, s) {
+const nx = MW / c, ny = MH / c, cx = Math.floor(u / c), cy = Math.floor(w / c);
+let d1 = 1e9, d2 = 1e9, ox = 0, oy = 0;
+for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+const gx = cx + i, gy = cy + j, wx = ((gx % nx) + nx) % nx, wy = ((gy % ny) + ny) % ny;
+const px = gx * c + 0.5 + hn(wx, wy, s) * (c - 1), py = gy * c + 0.5 + hn(wx, wy, s + 7) * (c - 1);
+const dx = u + 0.5 - px, dy = w + 0.5 - py, d = Math.hypot(dx, dy);
+if (d < d1) { d2 = d1; d1 = d; ox = dx; oy = dy; } else if (d < d2) d2 = d;
+}
+return [d1, d2, ox, oy];
+}
+
+
+const fine = (u, w) => (0.6 * bay(u, w) + 0.4 * ph(u, w, 15) < 0.25 ? 0.93 : 1);
+
+
+
+
+
+function deck(u, w, sl) {
+const s = sl < 0 ? -1 : 1, a = 2 * w - s * u, b = 2 * w + s * u;
+const row = Math.floor(a / 8), y = a - row * 8;
+if (y >= 6) return 0.72;
+const off = Math.floor(hn(row & 3, 0, 61) * 32);
+if (((b + off) & 31) < 2) return 0.78;
+const tone = 0.94 + 0.1 * hn(row & 3, 0, 62);
+return tone * (y < 2 ? 1.08 : fine(u, w));
+}
+const MATF = {
+
+mottle(u, w) { return 1 + 0.06 * q3((pn(u, w, 11, 4) - 0.5) * 1.8 + (ph(u, w, 12) - 0.5) * 0.9, u, w); },
+
+
+
+grain(u, w) {
+const d = 0.27 + 0.4 * pn(u, w, 11, 4) + 0.12 * (ph(u, w, 12) - 0.5);
+return 0.65 * bay(u, w) + 0.35 * ph(u, w, 14) < d ? 0.9 : ph(u, w, 13) > 0.85 ? 1.09 : 1.04;
+},
+
+
+canvas(u, w) {
+const k = (u - w) & 3, m = 1 + 0.04 * q3((pn(u, w, 22, 8) - 0.5) * 1.6, u, w);
+return (k === 0 ? 0.86 : k === 2 ? 1.08 : k === 1 ? 0.96 : 1) * m;
+},
+
+speck(u, w) { const t = ph(u, w, 31); return t < 0.1 ? 0.84 : t > 0.94 ? 1.1 : (1 + 0.05 * q3((pn(u, w, 32, 4) - 0.5) * 1.7, u, w)) * fine(u, w); },
+
+gravel(u, w) { const t = ph(u, w, 41); return t < 0.2 ? 0.84 : t > 0.84 ? 1.12 : 1 + 0.05 * q3((pn(u, w, 42, 2) - 0.5) * 1.6, u, w); },
+
+grass(u, w) {
+const t = ph(u, w, 45);
+if (t < 0.13) return 0.8;
+if (ph(u, w + 1, 45) < 0.13) return 0.88;
+return t > 0.9 ? 1.13 : 1 + 0.05 * q3((pn(u, w, 46, 4) - 0.5) * 1.7, u, w);
+},
+
+
+leaf(u, w) {
+const r = cells(u, w, 4, 51), d1 = r[0], gap = r[1] - d1, n = ph(u, w, 52);
+if (gap < 0.45 && n < 0.75) return 0.64;
+const lit = -(r[2] * 0.8 + r[3] * 1.2) / 2.2 + (n - 0.5) * 0.9 + (pn(u, w, 53, 2) - 0.5) * 0.8;
+return lit > 0.45 ? 1.2 : lit > 0.05 ? 1.05 : lit > -0.45 ? 0.9 : 0.76;
+},
+
+
+plank(u, w) {
+const row = Math.floor(w / 4), y = w & 3, len = 16, off = Math.floor(hn(row & 3, 0, 61) * len);
+if (y === 3) return 0.7;
+const x = ((u + off) % len + len) % len;
+if (x === 0) return 0.76;
+const tone = 0.95 + 0.1 * hn((u + off - x) / len & 1, row & 3, 62);
+return tone * (y === 0 ? 1.08 : fine(u, w)) * (ph(u, w, 63) < 0.08 ? 0.9 : 1);
+},
+
+deck,
+
+
+vgrain(u, w) {
+const c = hn(u & 31, (w >> 3) & 1, 64);
+return c < 0.3 ? 0.86 : c > 0.82 ? 1.08 : c > 0.56 ? 0.95 : fine(u, w);
+},
+
+shingle(u, w) {
+const row = Math.floor(w / 4), y = w & 3, x = (u + (row & 1) * 4) & 7;
+if (y === 3) return 0.72;
+if (x === 0) return 0.82;
+const tone = 0.94 + 0.12 * hn(((u + (row & 1) * 4) >> 3) & 3, row & 3, 71);
+return tone * (y === 0 ? 1.1 : fine(u, w));
+},
+
+brick(u, w) {
+const row = Math.floor(w / 4), y = w & 3, x = (u + (row & 1) * 4) & 7;
+if (y === 3 || x === 0) return 0.8;
+const tone = 0.95 + 0.1 * hn(((u + (row & 1) * 4) >> 3) & 3, row & 3, 81);
+return tone * (y === 0 ? 1.07 : fine(u, w));
+},
+
+metal(u, w) { const y = w & 7; return y === 0 ? 1.16 : y === 7 ? 0.84 : (1 + 0.04 * q3((ph(u, w, 91) - 0.5) * 1.2, u, w)) * fine(u, w); },
+
+paving(u, w) {
+const a = ((u >> 1) + w) & 7, b = ((u >> 1) - w) & 7;
+if (a === 0 || b === 0) return 0.82;
+const t = ph(u, w, 101);
+return t < 0.06 ? 0.9 : t > 0.96 ? 1.08 : fine(u, w);
+},
+
+glass(u, w) { const x = ((u - 2 * w) % MW + MW) % MW; return x < 2 ? 1.22 : x > 12 && x < 14 ? 1.12 : 1; },
+
+
+shade1(u, w) { return (u + w) & 1 ? 0.85 : 1; },
+shade2(u, w) { return (u + w) & 1 ? 0.74 : 0.87; },
+lit1(u, w) { return (u + w) & 1 ? 1 : 1.16; },
+};
+
+
+const SLOPED = { plank: 1, shingle: 1, brick: 1, metal: 1, deck: 1 };
+const FREE = { deck: 1 };
+/** factor of material mat at texel (x, y) of the screen, face slope sl */
+function matF(mat, x, y, sl) {
+const f = MATF[mat];
+if (!f) return 1;
+if (FREE[mat]) return f(x, y, sl);
+return SLOPED[mat] && sl ? f(x, y - sl * Math.floor(x / 2)) : f(x, y);
+}
+const OVL = new Map();
+/**
+   * The overlay pattern of material mat (null where there is no canvas):
+   * fill it over a face just filled with its colour. sl: slope (-1, 0, 1);
+   * s: device px per L-px of the context (kOf).
+   */
+function overlay(mat, sl, s) {
+if (!MATF[mat]) return null;
+sl = SLOPED[mat] ? (sl | 0) : 0;
+const t = Math.max(1, Math.round(s || 1)), key = mat + '|' + sl + '|' + Math.round((s || 1) * 64);
+let p = OVL.get(key);
+if (p !== undefined) return p;
+p = null;
+try {
+if (G.gfx && G.gfx.makeCanvas && typeof ImageData !== 'undefined') {
+const w = MW * t, h = MH * t, cv = G.gfx.makeCanvas(w, h), x = cv.getContext('2d');
+const img = new ImageData(w, h), d = img.data;
+for (let v = 0; v < MH; v++) for (let u = 0; u < MW; u++) {
+const f = matF(mat, u, v, sl);
+if (f === 1) continue;
+const c = f < 1 ? 0 : 255, a = Math.round(Math.min(1, f < 1 ? 1 - f : f - 1) * 255);
+for (let j = 0; j < t; j++) for (let i = 0; i < t; i++) {
+const o = ((v * t + j) * w + u * t + i) * 4;
+d[o] = d[o + 1] = d[o + 2] = c; d[o + 3] = a;
+}
+}
+x.putImageData(img, 0, 0);
+p = x.createPattern(cv, 'repeat');
+if (p && p.setTransform && typeof DOMMatrix !== 'undefined' && s && s !== 1) p.setTransform(new DOMMatrix([1 / s, 0, 0, 1 / s, 0, 0]));
+}
+} catch (e) { p = null; }
+OVL.set(key, p);
+return p;
+}
+/**
+   * The overlays of one device scale s, for a drawing that lays many:
+   * set.get(mat, sl) is overlay(mat, sl, s) without building a key (an
+   * array lookup once the pattern is made). The patterns do not depend on
+   * the colour under them, so a whole park needs a few dozen of them, made
+   * once: a moving part is filled with its plain colour and then with the
+   * overlay, like a static one (no pattern is ever made per frame).
+   */
+const OVS = new Map();
+function overlays(s) {
+s = s || 1;
+const key = Math.round(s * 64);
+let set = OVS.get(key);
+if (!set) {
+const m = {};
+set = {
+s,
+get(mat, sl) {
+let a = m[mat];
+if (!a) a = m[mat] = [undefined, undefined, undefined];
+const i = (SLOPED[mat] ? (sl | 0) : 0) + 1;
+let p = a[i];
+if (p === undefined) p = a[i] = overlay(mat, sl, s);
+return p;
+},
+};
+OVS.set(key, set);
+}
+return set;
+}
+/**
+   * Buf art: fn(x, y) painting ramp R at step i, moved per L-px (2 x 2 Buf
+   * px) by material mat (sl as above). The steps stay within 1..7.
+   */
+function bufTex(R, i, mat, sl) {
+return (x, y) => {
+const f = matF(mat, x >> 1, y >> 1, sl);
+let k = i + (f < 0.78 ? -2 : f < 0.965 ? -1 : f > 1.15 ? 2 : f > 1.02 ? 1 : 0);
+k = k < 1 ? 1 : k > 7 ? 7 : k;
+return R[k];
+};
+}
+/**
+   * Buf art: break up what is still a plain block. An L-px (2 x 2 Buf px on
+   * the even grid) of one opaque colour inside a 5 x 5 block of the same
+   * colour (a band of a dithered ramp is narrower, and is left alone) takes,
+   * on stone and concrete (a grey of mid tone), A's stone speckle (a darker
+   * or lighter tone on a hash, about one in five); on paint, a sparse
+   * ordered dither of a slightly darker tone. A finish for painted pieces,
+   * run once when their sprite is made.
+   */
+const SPK = new Map();
+function speckTone(c, f) {
+const key = c * 4 + (f < 0.9 ? 0 : f < 1 ? 1 : 2);
+let v = SPK.get(key);
+if (v === undefined) {
+const u = unpk(c), t = tone(u, f);
+v = pk(t[0], t[1], t[2], u[3]);
+if (SPK.size > 8192) SPK.clear();
+SPK.set(key, v);
+}
+return v;
+}
+function speckle(b, seed) {
+const W = b.w >> 1, H = b.h >> 1, d = b.d, bw = b.w;
+if (W < 5 || H < 5) return b;
+
+const L = new Uint32Array(W * H);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+const o = 2 * y * bw + 2 * x, c = d[o];
+L[y * W + x] = c >>> 24 === 255 && d[o + 1] === c && d[o + bw] === c && d[o + bw + 1] === c ? c : 0;
+}
+const stone = new Map();
+const isStone = (c) => {
+let v = stone.get(c);
+if (v === undefined) {
+const u = unpk(c), mx = Math.max(u[0], u[1], u[2]), mn = Math.min(u[0], u[1], u[2]), l = (u[0] + u[1] + u[2]) / 3;
+stone.set(c, v = mx - mn < 28 && l > 55 && l < 200);
+}
+return v;
+};
+const out = [];
+for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+const c = L[y * W + x];
+if (!c) continue;
+let same = true;
+for (let j = -2; j <= 2 && same; j++) for (let i = -2; i <= 2; i++) if (L[(y + j) * W + x + i] !== c) { same = false; break; }
+if (!same) continue;
+let f;
+if (isStone(c)) { const h = hn(x, y, seed | 0); if (h > 0.13 && h < 0.92) continue; f = h <= 0.13 ? 0.86 : 1.1; }
+else { if (B4[((y & 3) << 2) | (x & 3)] >= 3) continue; f = 0.93; }
+out.push(y * W + x, f);
+}
+
+for (let k = 0; k < out.length; k += 2) {
+const q = out[k], x = q % W, y = (q - x) / W, v = speckTone(L[q], out[k + 1]), o = 2 * y * bw + 2 * x;
+d[o] = d[o + 1] = d[o + bw] = d[o + bw + 1] = v;
+}
+return b;
+}
+/** slope of a screen direction (dx, dy): 0 level, 1 down-right, -1 up-right */
+const slopeOf = (dx, dy) => (Math.abs(dy) < 0.3 * Math.abs(dx) ? 0 : dx * dy > 0 ? 1 : -1);
+const TEX = { MATF, matF, overlay, overlays, bufTex, speckle, slopeOf, SLOPED, stats: () => ({ overlays: OVL.size, sets: OVS.size }) };
+
+
+
+
+
 function Iso(b, ox, oy, rot) {
 rot = rot | 0;
 const P = (x, y, z) => {
@@ -27387,8 +28232,9 @@ const cs = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => { for (let k
 const X0 = Math.min(...cs.map((c) => c[0])), X1 = Math.max(...cs.map((c) => c[0]));
 const Y0 = Math.min(...cs.map((c) => c[1])), Y1 = Math.max(...cs.map((c) => c[1]));
 const Q = (x, y, z) => [ox + (x - y) * 64, oy + (x + y) * 32 - z * 16];
-const tex = opt.tex;
-const fl = (i, face) => (tex ? (x, y) => tex(x, y, face, i) : R[i]);
+const tex = opt.tex, mat = opt.mat || 'mottle';
+
+const fl = (i, face) => (tex ? (x, y) => tex(x, y, face, i) : opt.plain ? R[i] : bufTex(R, i, face === 't' && mat === 'plank' ? 'deck' : mat, face === 'r' ? -1 : 1));
 b.poly([Q(X0, Y1, z0), Q(X1, Y1, z0), Q(X1, Y1, z1), Q(X0, Y1, z1)], fl(opt.left == null ? 5 : opt.left, 'l'));
 b.poly([Q(X1, Y0, z0), Q(X1, Y1, z0), Q(X1, Y1, z1), Q(X1, Y0, z1)], fl(opt.right == null ? 3 : opt.right, 'r'));
 if (!opt.noTop) b.poly([Q(X0, Y0, z1), Q(X1, Y0, z1), Q(X1, Y1, z1), Q(X0, Y1, z1)], fl(opt.top == null ? 6 : opt.top, 't'));
@@ -27403,7 +28249,10 @@ const steps = Math.max(1, Math.ceil(cyb - cyt));
 const bias = opt.bias || 0;
 const col = (px, py, t) => {
 const b0 = 0.62 - 0.42 * t + 0.25 * Math.sqrt(Math.max(0, 1 - t * t)) + bias;
-return opt.tex ? opt.tex(px, py, t, b0) : sh(R, Math.max(0, Math.min(1, b0)), px, py);
+if (opt.tex) return opt.tex(px, py, t, b0);
+
+if (opt.plain) return sh(R, Math.max(0, Math.min(1, b0)), px, py);
+return sh(R, Math.max(0, Math.min(0.95, Math.min(0.8, b0) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2)), px, py);
 };
 
 
@@ -27421,7 +28270,7 @@ for (let py = y0; py + 0.5 <= yb; py++) b.px(px, py, col(px, py, dx));
 }
 if (!opt.noTop) {
 const rt = r1 * 90.5;
-b.ell(cx, cyt, rt, rt * 0.5, (px, py, dx, dy) => (opt.top ? opt.top(px, py, dx, dy) : sh(R, 0.8 - 0.2 * dx - 0.15 * dy + bias, px, py)));
+b.ell(cx, cyt, rt, rt * 0.5, (px, py, dx, dy) => (opt.top ? opt.top(px, py, dx, dy) : sh(R, opt.plain ? 0.8 - 0.2 * dx - 0.15 * dy + bias : Math.min(0.95, Math.min(0.84, 0.8 - 0.2 * dx - 0.15 * dy + bias) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2), px, py)));
 }
 };
 
@@ -27433,7 +28282,8 @@ b.ell(cx, cy, rx, ry, (px, py, dx, dy, d) => {
 const nz = Math.sqrt(Math.max(0, 1 - d));
 const l = -0.55 * dx - 0.6 * dy + 0.58 * nz;
 const v = 0.5 + 0.5 * l + (opt.bias || 0);
-return opt.tex ? opt.tex(px, py, v, dx, dy) : sh(R, Math.max(0, Math.min(1, v)), px, py);
+if (opt.tex) return opt.tex(px, py, v, dx, dy);
+return sh(R, opt.plain ? Math.max(0, Math.min(1, v)) : Math.max(0, Math.min(0.95, Math.min(0.84, v) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2)), px, py);
 });
 };
 return I;
@@ -27699,6 +28549,8 @@ Buf, opq, outline, epx, up2, snapOutline, crop, canvasOf, stampBuf, stampStats, 
 
 paletteList, quantiser, quantColor, quantise, snapAlpha, pixeliseBuf, POST, kOf,
 pixelise, pixeliseMake, spec, specOf,
+
+tex: TEX,
 });
 
 
@@ -28678,6 +29530,21 @@ if (riderLru.size > 512) riderLru.delete(riderLru.keys().next().value);
 }
 return { w: r.w, h: r.h, ax: r.ax, ay: r.ay, draw(c) { blit(c, r); } };
 }
+
+
+
+let riderSprites = {};
+function riderSprite(view, look, handsUp, vd) {
+const front = vd === 1 || vd === 2, key = (look * 2 + (handsUp ? 1 : 0)) * 2 + (front ? 1 : 0);
+const m = riderSprites[view.k] || (riderSprites[view.k] = new Map());
+let s = m.get(key);
+if (!s) {
+if (m.size > 2048) m.clear();
+s = view.sprite('cride:' + key, () => riderHead(look, handsUp, vd));
+m.set(key, s);
+}
+return s;
+}
 function cropPair(b, big, ax, ay) {
 const { w, h, d } = b;
 let x0 = w, y0 = h, x1 = -1, y1 = -1;
@@ -28704,9 +29571,10 @@ build, personCtx, shapeOf, riderHead,
 clear() { caches = {}; wholeLru.clear(); riderLru.clear(); },
 };
 G.classic.riderHead = riderHead;
+G.classic.riderSprite = riderSprite;
 
 G.skins.register('classic', { peep: { add: peep.add, sprite: peep.sprite, draw: peep.draw } });
-G.events.on('skinChanged', function () { caches = {}; });
+G.events.on('skinChanged', function () { caches = {}; riderSprites = {}; });
 })();
 
 //# sourceURL=src/75-classic-peeps.ui.js
@@ -28834,7 +29702,10 @@ break;
 case 5: {
 const chk = (Math.floor(u * 2) + Math.floor(v * 2)) & 1;
 if (chk) { r = 64; g = 66; b = 72; }
-k = n < 0.1 ? 0.95 : 1;
+
+const fu = u * 2 - Math.floor(u * 2), fv = v * 2 - Math.floor(v * 2);
+k = n < 0.16 ? 0.93 : n > 0.92 ? 1.05 : 1;
+if (fu < 0.06 || fv < 0.06) k = chk ? 1.18 : 1.03; else if (fu > 0.94 || fv > 0.94) k = chk ? 0.85 : 0.9;
 break;
 }
 case 7:
@@ -30627,6 +31498,7 @@ return 0.38 + 0.66 * (0.5 + 0.5 * (u * LU + v * LV + z * LZ) / l);
 const LTOP = lraw(0, 0, 1);
 const lightView = (u, v, z) => lraw(u, v, z) / LTOP;
 const U = { shade: (c, f) => X.shade(c, f) };
+const TX = C.tex || null;
 
 
 
@@ -30654,11 +31526,20 @@ const x = b0x + s * bsx + d * bdx + h * bhx, y = b0y + s * bsy + d * bdy + h * b
 if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y;
 if (first) WK.ctx.moveTo(x, y); else WK.ctx.lineTo(x, y);
 }
-function fillPath(col, alpha, stroke) {
+
+
+
+function texPath(mat, dx, dy) {
+mat = mat || WK.mat || 'grain';
+if (mat === 'none' || !TX || !WK.lod) return;
+const pt = TX.overlay(mat, dx == null ? TX.slopeOf(bsx, bsy) : TX.slopeOf(dx, dy), WK.k);
+if (pt) { WK.ctx.fillStyle = pt; WK.ctx.fill(); }
+}
+function fillPath(col, alpha, stroke, dx, dy, mat) {
 const ctx = WK.ctx;
 ctx.closePath();
 ctx.fillStyle = col;
-if (alpha != null && alpha !== 1) { const a0 = ctx.globalAlpha; ctx.globalAlpha = a0 * alpha; ctx.fill(); ctx.globalAlpha = a0; } else ctx.fill();
+if (alpha != null && alpha !== 1) { const a0 = ctx.globalAlpha; ctx.globalAlpha = a0 * alpha; ctx.fill(); if (dx !== undefined) texPath(mat, dx, dy); ctx.globalAlpha = a0; } else { ctx.fill(); if (dx !== undefined) texPath(mat, dx, dy); }
 if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, 0.5 * WK.R.zoom); ctx.stroke(); }
 }
 const sideF = () => (WK.out ? WK.fO : WK.fI);
@@ -30667,16 +31548,16 @@ function prism(s0, s1, d0, d1, h0, h1, col, alpha, topCol) {
 if (h1 <= h0 || s1 <= s0) return;
 const ctx = WK.ctx, dF = WK.out ? d0 : d1, sC = WK.fwd ? s1 : s0;
 ctx.beginPath(); mv(s0, dF, h0, 1); mv(s1, dF, h0); mv(s1, dF, h1); mv(s0, dF, h1);
-fillPath(U.shade(col, sideF()), alpha);
+fillPath(U.shade(col, sideF()), alpha, null, bsx, bsy);
 ctx.beginPath(); mv(sC, d0, h0, 1); mv(sC, d1, h0); mv(sC, d1, h1); mv(sC, d0, h1);
-fillPath(U.shade(col, WK.fwd ? WK.fB : WK.fA), alpha);
+fillPath(U.shade(col, WK.fwd ? WK.fB : WK.fA), alpha, null, bdx, bdy);
 ctx.beginPath(); mv(s0, d0, h1, 1); mv(s1, d0, h1); mv(s1, d1, h1); mv(s0, d1, h1);
-fillPath(topCol || col, alpha);
+fillPath(topCol || col, alpha, null, null, null, WK.topMat);
 }
 
 function pane(s0, s1, d, h0, h1, col, alpha, lit) {
 WK.ctx.beginPath(); mv(s0, d, h0, 1); mv(s1, d, h0); mv(s1, d, h1); mv(s0, d, h1);
-fillPath(lit === false ? col : U.shade(col, sideF()), alpha);
+fillPath(lit === false ? col : U.shade(col, sideF()), alpha, null, bsx, bsy);
 }
 
 function vpoly(list, d, fill, stroke) {
@@ -30776,7 +31657,9 @@ prism(0, 1, dm - 0.012, dm + 0.012, top, top + 0.12, K);
 },
 hedge(W) {   // clipped hedge wall with leafy specks
 const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim;
+W.mat = 'leaf';
 prism(0, 1, 0.01, t, 0, H, C, 1, U.shade(C, 1.12));
+W.mat = null;
 if (!W.lod) return;
 const ctx = W.ctx, n = W.lod === 2 ? 34 : 14, dF = W.out ? 0.01 : t, z = Math.max(1, 1.3 * W.R.zoom);
 const dark = U.shade(K, sideF()), light = U.shade(C, 1.28 * sideF()), top = U.shade(C, 1.4);
@@ -30789,7 +31672,7 @@ ctx.fillRect(SX(s, d, h) - z / 2, SY(s, d, h) - z / 2, z, z);
 },
 brick(W) {   // red brick courses with a stone coping
 const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim, cap = H - 0.22;
-prism(0, 1, 0, t, 0, cap, C);
+W.mat = 'speck'; prism(0, 1, 0, t, 0, cap, C); W.mat = null;
 if (W.lod) {
 const dF = W.out ? 0 : t, segs = [], course = 0.3;
 let row = 0;
@@ -30845,7 +31728,7 @@ if (W.lod === 2) for (const s of pl) dot(s, dm, H + 0.2, 1.3, K);
 glass(W) {   // glass screen in a light frame
 const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim, dm = t * 0.5, bot = 0.18, top = H - 0.1;
 prism(0, 1, 0, t, 0, bot, K);
-pane(0, 1, dm, bot, top, C, 0.4);
+W.mat = 'glass'; pane(0, 1, dm, bot, top, C, 0.4); W.mat = null;
 if (W.lod) {
 const segs = [];
 for (const s0 of [0, 0.5]) {
@@ -31297,6 +32180,7 @@ WK.out = face(0, -1) > 0;
 WK.fwd = face(1, 0) > 0;
 WK.fO = L(0, -1); WK.fI = L(0, 1); WK.fB = L(1, 0); WK.fA = L(-1, 0);
 WK.endA = WK.endB = true;
+WK.k = k; WK.mat = WK.topMat = null;
 c.save();
 try { STYLES[d.style](WK); } finally { c.restore(); WK.R = WK.ctx = null; }
 }
@@ -31491,10 +32375,14 @@ list.map((q) => { const r = rotN(q[0], q[1], sd); return [r[0] + r[1], q[2]]; })
 const front = (sd, nx, ny) => faceIdx(nx, ny, sd) > 0;
 const box = (I, x0, y0, z0, x1, y1, z1, c, o) => I.box(x0, y0, z0, x1, y1, z1, R(c), o);
 const cyl = (I, x, y, z0, z1, r, c, o) => I.cyl(x, y, z0, z1, r, R(c), o);
-const cone = (I, x, y, z0, z1, r, c) => I.cyl(x, y, z0, z1, r, R(c), { r1: 0, noTop: true });
+const cone = (I, x, y, z0, z1, r, c, o) => I.cyl(x, y, z0, z1, r, R(c), Object.assign({ r1: 0, noTop: true }, o));
 const ball = (I, x, y, z, r, c, o) => I.ball(x, y, z, r, R(c), o);
 /** a thick line between two local points (w device px) */
-const seg = (I, a, b, w, c) => { const p = I.P(a[0], a[1], a[2]), q = I.P(b[0], b[1], b[2]); I.b.tline(p[0], p[1], q[0], q[1], w, typeof c === 'string' ? pkc(c) : c); };
+
+const seg = (I, a, b, w, c) => {
+const p = I.P(a[0], a[1], a[2]), q = I.P(b[0], b[1], b[2]), k = typeof c === 'string' ? pkc(c) : c, kd = C.dk(k, 3);
+I.b.tline(p[0], p[1], q[0], q[1], w, (x, y) => (hn(x >> 1, y >> 1, 9) < 0.2 ? kd : k));
+};
 /** round cap from z up by h (stacked slices) */
 function dome(I, x, y, z, r, h, c) {
 const n = 8;
@@ -31504,21 +32392,42 @@ I.cyl(x, y, z + h * t0, z + h * t1, r0, R(c), { r1: Math.max(0.001, r1), noTop: 
 }
 }
 /** translucent fill: the colour mixed over what is drawn (glass) */
+
 function glass(b, pts, rgb, a) {
 b.poly(pts, (x, y) => {
-const o = b.get(x, y);
-if (!o) return pk(rgb[0], rgb[1], rgb[2], 150);
+const o = b.get(x, y), f = TX ? TX.matF('glass', x >> 1, y >> 1, 0) : 1, g = (v) => Math.min(255, v + (255 - v) * (f - 1));
+if (!o) return pk(g(rgb[0]), g(rgb[1]), g(rgb[2]), f > 1 ? 190 : 150);
 const u = unpk(o);
-return pk(u[0] + (rgb[0] - u[0]) * a, u[1] + (rgb[1] - u[1]) * a, u[2] + (rgb[2] - u[2]) * a, 255);
+return pk(g(u[0] + (rgb[0] - u[0]) * a), g(u[1] + (rgb[1] - u[1]) * a), g(u[2] + (rgb[2] - u[2]) * a), 255);
 });
 }
-/** a flat polygon in local coordinates, shaded by a ramp step */
-const ip = (I, pts, c, i) => ipoly(I, pts, R(c)[i == null ? 5 : i]);
+/**
+   * a flat polygon in local coordinates, shaded by a ramp step with the
+   * texture of material mat (default A's soft mottle; 'plain': none). Rows of a
+   * sloped material follow the polygon's first level edge.
+   */
+const TX = C.tex;
+function ip(I, pts, c, i, mat) {
+i = i == null ? 5 : i;
+if (mat === 'plain' || !TX) { ipoly(I, pts, R(c)[i]); return; }
+mat = mat || 'mottle';
+let sl = 0;
+if (TX.SLOPED[mat]) {
+for (let k = 0; k < pts.length; k++) {
+const p = pts[k], q = pts[(k + 1) % pts.length];
+if (Math.abs(p[2] - q[2]) > 1e-6 || (p[0] === q[0] && p[1] === q[1])) continue;
+const a = I.P(p[0], p[1], p[2]), z = I.P(q[0], q[1], q[2]);
+sl = TX.slopeOf(z[0] - a[0], z[1] - a[1]);
+break;
+}
+}
+ipoly(I, pts, TX.bufTex(R(c), i, mat, sl));
+}
 /** a flag of colour col on a pole at (x, y) from z0 to z1, flying towards +x of the view */
 function flag(I, sd, x, y, z1, w, h, col, mark) {
 seg(I, [x, y, 0], [x, y, z1 + 0.6], 3, IRON);
 const d = rotN(1, 0, (4 - sd) & 3), fx = d[0] * w, fy = d[1] * w;
-ip(I, [[x, y, z1], [x + fx, y + fy, z1 - 0.3], [x + fx * 1.05, y + fy * 1.05, z1 - h - 0.2], [x, y, z1 - h]], col, 5);
+ip(I, [[x, y, z1], [x + fx, y + fy, z1 - 0.3], [x + fx * 1.05, y + fy * 1.05, z1 - h - 0.2], [x, y, z1 - h]], col, 5, 'canvas');
 if (mark) { const c = I.P(x + fx * 0.5, y + fy * 0.5, z1 - h / 2 - 0.15); I.b.ell(c[0], c[1], 4, 4, pkc(mark)); }
 ball(I, x, y, z1 + 0.7, 0.04, BRASS);
 }
@@ -31542,7 +32451,8 @@ opt = Object.assign({}, opt);
 const fa = flatArt(id), hz = opt.hz || fa.hz, r = opt.r || fa.r;
 const bx = opt.w ? bigBox(opt.w, opt.d, hz) : null, ax = bx ? bx[2] : SAX, ay = bx ? bx[3] : SAY;
 if (bx) opt.box = bx;
-obj(id, (col, drained) => ({ draw(b, sd, fr) { paint(Iso(b, ax, ay, sd), b, sd, fr, col || opt.col, drained); } }), r, hz, opt);
+
+obj(id, (col, drained) => ({ draw(b, sd, fr) { paint(Iso(b, ax, ay, sd), b, sd, fr, col || opt.col, drained); if (TX) TX.speckle(b, 17); } }), r, hz, opt);
 CS[id].classic.theme = true;
 }
 
@@ -31611,7 +32521,7 @@ ball(I, 0, 0, Z + 7.3, 0.05, BRASS);
 piece('landmark.glasshouse', (I, b, sd, fr, col) => {
 const trim = col || TEAL, HX = 1.9, HY = 1.35, WZ = 8, RZ = 9, Z0 = 0.6, GL = [190, 226, 238];
 box(I, -2, -1.5, 0, 2, 1.5, Z0, '#c9c6bd');
-ip(I, [[-HX, -HY, Z0 + 0.02], [HX, -HY, Z0 + 0.02], [HX, HY, Z0 + 0.02], [-HX, HY, Z0 + 0.02]], '#4f8a5a', 4);
+ip(I, [[-HX, -HY, Z0 + 0.02], [HX, -HY, Z0 + 0.02], [HX, HY, Z0 + 0.02], [-HX, HY, Z0 + 0.02]], '#4f8a5a', 4, 'grass');
 
 const arc = (x) => { const o = []; for (let i = 0; i <= 12; i++) { const a = i / 12 * Math.PI; o.push([x, Math.cos(a) * HY, Z0 + WZ + Math.sin(a) * RZ]); } return o; };
 const end = (x) => [[x, HY, Z0]].concat(arc(x), [[x, -HY, Z0]]);
@@ -31723,7 +32633,7 @@ if (i % 3 === 0) b.ell(x1, y1 - 6, 3.5, 9, (x, y, dx) => sh(P1, c01(0.7 - 0.3 * 
 
 piece('bed.sunflower', (I, b, sd, fr) => {
 box(I, -0.44, -0.44, 0, 0.44, 0.44, 0.5, STONE);
-ip(I, [[-0.38, -0.38, 0.52], [0.38, -0.38, 0.52], [0.38, 0.38, 0.52], [-0.38, 0.38, 0.52]], '#6c4c32', 3);
+ip(I, [[-0.38, -0.38, 0.52], [0.38, -0.38, 0.52], [0.38, 0.38, 0.52], [-0.38, 0.38, 0.52]], '#6c4c32', 3, 'gravel');
 const rnd = rng(7), Sk = R('#4a7a2a'), Y = R('#f6c82c'), Br = R('#6a4220');
 const pl = [];
 for (let i = 0; i < 9; i++) { const x = ((i % 3) - 1) * 0.26 + (rnd() - 0.5) * 0.06, y = (Math.floor(i / 3) - 1) * 0.26 + (rnd() - 0.5) * 0.06; pl.push([x, y]); }
@@ -31807,7 +32717,8 @@ ball(I, 0, 0, 2.8, 0.04, '#fff3a0');
 }, { sym: true });
 
 
-const rivets = (base) => (x, y, t, v) => sh(R(base), c01(v + (((y >> 1) % 9 === 0 && ((x >> 1) & 1)) ? 0.22 : 0)), x, y);
+
+const rivets = (base) => (x, y, t, v) => sh(R(base), c01(Math.min(0.8, v) + (((y >> 1) % 9 === 0 && ((x >> 1) & 1)) ? 0.15 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y);
 piece('gear.cogs', (I, b) => {
 const cog = (z, r, c) => {
 cyl(I, 0, 0, z, z + 0.8, r, c, { top: (x, y, dx, dy) => { const a = Math.atan2(dy, dx); return sh(R(c), c01(0.7 - 0.2 * dx + (Math.cos(a * 10) > 0.3 ? 0.08 : -0.12) + (dx * dx + dy * dy < 0.12 ? -0.35 : 0)), x, y); } });
@@ -31864,7 +32775,7 @@ cyl(I, q[0], q[1], 2, 2.6, q[2], q[3], { top: (x, y, dx, dy) => sh(R(q[3]), c01(
 }]);
 const tower = [0, 0, () => {
 const Wl = '#8a5a44';
-box(I, -0.55, -0.55, 2, 0.55, 0.55, 15, Wl, { tex: (x, y, f) => sh(R(Wl), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + (((y >> 2) & 1) && ((x >> 3) + ((y >> 3) & 1)) & 1 ? -0.06 : 0)), x, y) });
+box(I, -0.55, -0.55, 2, 0.55, 0.55, 15, Wl, { mat: 'brick' });
 box(I, -0.62, -0.62, 15, 0.62, 0.62, 15.8, BRASS);
 for (const [nx, ny] of [[1, 0], [0, 1]]) if (front(sd, nx, ny)) {
 const c = I.P(nx * 0.56, ny * 0.56, 12.2), w = I.P(nx * 0.56, ny * 0.56, 6.5);
@@ -31874,8 +32785,8 @@ b.ell(w[0], w[1], 9, 10, R(BRASS)[3]); b.ell(w[0], w[1], 7, 8, pkc('#2a2420'));
 for (let k = 0; k < 6; k++) { const a = k / 6 * TAU; b.line(w[0], w[1], w[0] + Math.cos(a) * 6, w[1] + Math.sin(a) * 7, R(BRASS)[5]); }
 }
 const z = 15.8, r = 0.6;
-ip(I, [[-r, r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 5);
-ip(I, [[r, -r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 3);
+ip(I, [[-r, r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 5, 'shingle');
+ip(I, [[r, -r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 3, 'shingle');
 seg(I, [0, 0, z + 4.4], [0, 0, z + 5.6], 2, BRASS); ball(I, 0, 0, z + 5.8, 0.05, BRASS);
 }];
 zs(sd, cogs.concat([tower, [-0.85, -0.85, () => { cyl(I, -0.85, -0.85, 2, 8, 0.1, '#6a3a2a'); cyl(I, -0.85, -0.85, 8, 8.4, 0.14, IRON); }]]));
@@ -31968,7 +32879,7 @@ b.ell(c[0], c[1], 96, 22, (x, y, dx) => sh(R('#ece2cc'), c01(0.4 - 0.2 * dx), x,
 b.ell(c[0], c[1] - 2, 98, 66, (x, y, dx, dy, d) => {
 if (dy > 0.05) return 0;
 const sx = Math.round(dx * 3.6), sy = Math.round(dy * 3.4), spot = Math.hypot(dx * 3.6 - sx, dy * 3.4 - sy) < 0.28 && (sx + sy) % 2 === 0;
-return sh(spot ? Wh : Rd, c01(0.55 + 0.4 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (spot ? 0.1 : 0)), x, y);
+return sh(spot ? Wh : Rd, c01(Math.min(0.84, 0.55 + 0.4 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (spot ? 0.1 : 0)) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y);
 });
 }]]);
 }, { w: 2, d: 2, off: 0 });
@@ -32016,7 +32927,8 @@ b.rect(c[0] - 14, c[1] - 9, 4, 18, Y); b.rect(c[0] + 10, c[1] - 9, 4, 18, Y); b.
 piece('star.dome', (I, b) => {
 cyl(I, 0, 0, 0, 1.4, 0.42, '#c8ccd4');
 const c = I.P(0, 0, 1.4);
-b.ell(c[0], c[1] - 2, 38, 36, (x, y, dx, dy, d) => (dy > 0.04 ? 0 : sh(R('#8ad0f0'), c01(0.5 + 0.45 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (Math.abs(dx) < 0.06 || Math.abs(dy + 0.5) < 0.04 ? 0.25 : 0)), x, y)));
+
+b.ell(c[0], c[1] - 2, 38, 36, (x, y, dx, dy, d) => (dy > 0.04 ? 0 : sh(R('#8ad0f0'), c01(0.5 + 0.45 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (Math.abs(dx) < 0.06 || Math.abs(dy + 0.5) < 0.04 || Math.abs(dx - 0.5) < 0.04 || Math.abs(dx + 0.5) < 0.04 ? 0.25 : 0) + (TX.matF('glass', x >> 1, y >> 1, 0) - 1) * 1.6), x, y)));
 seg(I, [0, 0, 5.6], [0, 0, 7.2], 2, IRON); ball(I, 0, 0, 7.3, 0.04, '#ff5040');
 }, { sym: true });
 piece('star.beacon', (I, b, sd, fr) => {
@@ -32030,13 +32942,16 @@ piece('star.dish', (I, b, sd) => {
 cyl(I, 0, 0, 0, 1.6, 0.55, '#c8ccd4');
 cyl(I, 0, 0, 1.6, 6, 0.14, '#8a8e98');
 const c = I.P(0, 0, 9), d = rotN(1, 1, (4 - sd) & 3), sx = (d[0] - d[1]) > 0 ? 1 : -1;
-b.ell(c[0], c[1], 78, 56, (x, y, dx, dy, dd) => sh(R('#e6e8ee'), c01(0.45 + 0.4 * dx * sx - 0.2 * dy + (dd > 0.85 ? 0.25 : 0)), x, y));
+
+b.ell(c[0], c[1], 78, 56, (x, y, dx, dy, dd) => sh(R('#e6e8ee'), c01(0.45 + 0.4 * dx * sx - 0.2 * dy + (dd > 0.85 ? 0.25 : 0) +
+(dd < 0.85 && (Math.cos(Math.atan2(dy, dx) * 12) > 0.93 || Math.abs(Math.sqrt(dd) - 0.55) < 0.025) ? -0.16 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y));
 b.tline(c[0] - 40 * sx, c[1] + 30, c[0] + 10 * sx, c[1] - 30, 3, R(IRON)[4]);
 b.tline(c[0] + 40 * sx, c[1] + 30, c[0] + 10 * sx, c[1] - 30, 3, R(IRON)[4]);
 b.ell(c[0] + 10 * sx, c[1] - 32, 5, 5, R('#d8402a')[5]);
 }, { w: 2, d: 2, off: 0 });
 piece('star.rocket', (I, b, sd) => {
-cyl(I, 0, 0, 0, 0.6, 1.36, '#9a9ea8');
+
+cyl(I, 0, 0, 0, 0.6, 1.36, '#9a9ea8', { plain: true });
 const gx = 0.95, gy = -0.6, gantry = [gx, gy, () => {
 for (const [ox, oy] of [[-0.18, -0.18], [0.18, -0.18], [0.18, 0.18], [-0.18, 0.18]]) seg(I, [gx + ox, gy + oy, 0.6], [gx + ox, gy + oy, 17], 3, R('#c8302a')[4]);
 for (let z = 0.6; z < 17; z += 2) { seg(I, [gx - 0.18, gy + 0.18, z], [gx + 0.18, gy + 0.18, z + 2], 2, R('#c8302a')[5]); seg(I, [gx + 0.18, gy - 0.18, z], [gx + 0.18, gy + 0.18, z + 2], 2, R('#c8302a')[3]); }
@@ -32047,7 +32962,7 @@ const rocket = [0, 0, () => {
 const fins = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 zs(sd, fins.filter((f) => !front(sd, f[0], f[1])).map((f) => [f[0], f[1], () => ip(I, [[f[0] * 0.25, f[1] * 0.25, 1], [f[0] * 0.65, f[1] * 0.65, 0.8], [f[0] * 0.25, f[1] * 0.25, 4.5]], '#d8302a', 3)]));
 cyl(I, 0, 0, 0.8, 15, 0.3, WHITE, { tex: (x, y, t, v) => sh(R(y < I.P(0, 0, 9)[1] && y > I.P(0, 0, 10.5)[1] ? '#3a6ae0' : WHITE), c01(v), x, y) });
-cone(I, 0, 0, 15, 21, 0.3, '#d8302a');
+cone(I, 0, 0, 15, 21, 0.3, '#d8302a', { plain: true });
 zs(sd, fins.filter((f) => front(sd, f[0], f[1])).map((f) => [f[0], f[1], () => ip(I, [[f[0] * 0.25, f[1] * 0.25, 1], [f[0] * 0.65, f[1] * 0.65, 0.8], [f[0] * 0.25, f[1] * 0.25, 4.5]], '#d8302a', 5)]));
 }];
 zs(sd, [gantry, rocket]);
@@ -32069,7 +32984,7 @@ seg(I, [q[0] * 0.65, q[1] * 0.65, 0], [q[0] * 0.42, q[1] * 0.42, 10], 6, R(WOOD)
 zs(sd, legs.filter((l) => !front(sd, l[0], l[1]) || !front(sd, l[1], l[0])));
 for (const z of [3, 6.5]) { seg(I, [-0.6, 0.6, z - 2], [0.6, 0.6, z], 3, R(WOOD_D)[4]); seg(I, [0.6, -0.6, z - 2], [0.6, 0.6, z], 3, R(WOOD_D)[3]); }
 zs(sd, legs.filter((l) => front(sd, l[0], l[1]) && front(sd, l[1], l[0])));
-box(I, -0.6, -0.6, 10, 0.6, 0.6, 10.6, WOOD);
+box(I, -0.6, -0.6, 10, 0.6, 0.6, 10.6, WOOD, { mat: 'plank' });
 seg(I, [0, 0, 10.6], [0, 0, 18], 5, R(WOOD_D)[4]);
 cyl(I, 0, 0, 15, 16.2, 0.25, WOOD, { r1: 0.3 });
 flag(I, sd, 0, 0, 20, 0.3, 1.6, '#23262e', '#f4f0e6');
@@ -32084,10 +32999,10 @@ b.rect(l[0] - 3, l[1] - 8, 6, 8, pk(255, 160 + 70 * fl, 60, 255));
 }, { off: 0, frames: 6 });
 piece('spooky.crypt', (I, b, sd) => {
 const S = '#8a8a92';
-box(I, -0.8, -0.65, 0, 0.8, 0.65, 6, S, { tex: (x, y, f) => sh(R(S), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + ((y >> 3) % 2 && (x >> 4) % 2 ? -0.05 : 0) + (hn(x >> 1, y >> 1, 4) < 0.06 ? -0.2 : 0)), x, y) });
-ip(I, [[-0.85, 0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 5);
-ip(I, [[0.85, -0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9]], S, 3);
-ip(I, [[-0.85, -0.7, 6], [0.85, -0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 4);
+box(I, -0.8, -0.65, 0, 0.8, 0.65, 6, S, { tex: (x, y, f) => sh(R(S), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + ((y >> 3) % 2 && (x >> 4) % 2 ? -0.05 : 0) + (hn(x >> 1, y >> 1, 4) < 0.06 ? -0.2 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y) });
+ip(I, [[-0.85, 0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 5, 'shingle');
+ip(I, [[0.85, -0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9]], S, 3, 'brick');
+ip(I, [[-0.85, -0.7, 6], [0.85, -0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 4, 'shingle');
 if (front(sd, 1, 0)) { const c = I.P(0.8, 0, 0); b.ell(c[0], c[1] - 18, 10, 20, (x, y, dx, dy) => (dy > 0.9 ? 0 : pkc('#1a1418'))); }
 else if (front(sd, -1, 0)) { const c = I.P(-0.8, 0, 6); b.rect(c[0] - 2, c[1] - 30, 4, 12, R(S)[6]); }
 const t = I.P(0.6, 0, 9); b.rect(t[0] - 1, t[1] - 14, 3, 14, R(S)[6]); b.rect(t[0] - 5, t[1] - 10, 11, 3, R(S)[6]);
@@ -32132,27 +33047,29 @@ const s0 = p + (1 - 2 * p) * i / n, s1 = p + (1 - 2 * p) * (i + 1) / n, sm = (s0
 const hh = o.flat ? spring : spring + rise * Math.sin(Math.PI * (sm - p) / (1 - 2 * p));
 items.push([sm, () => prism(s0, s1, 0, t, hh, hh + (o.band || 0.6), i === (n >> 1) && o.key ? Kc : (o.bandCol || C))]);
 }
+W.mat = o.mat || null;
 for (const [, fn] of items.sort((a, b) => (WK_fwd() ? a[0] - b[0] : b[0] - a[0]))) fn();
+W.mat = null;
 if (o.deco) o.deco(H, t, spring, rise);
 }
 const WK_fwd = () => K.WK.fwd;
 const front_d = () => (K.WK.out ? -0.03 : K.WK.t + 0.03);
-STYLES.archHedge = (W) => arch(W, { pier: 0.16, band: 0.9, deco: (H) => { for (let i = 0; i < 7; i++) dot(0.15 + i * 0.12, front_d(), H * 0.62 + Math.sin(i / 6 * Math.PI) * H * 0.3, 0.9, U.shade(W.def.color, 1.35)); } });
-STYLES.archBrick = (W) => arch(W, { key: true, capCol: U.shade(W.def.trim, 0.95), deco: (H, t) => { const segs = []; for (let h = 0.4; h < H * 0.6; h += 0.4) segs.push(0, h, 0.13, h, 0.87, h, 1, h); lines(segs, front_d(), U.shade(W.def.color, sideF() * 0.8), 0.5); } });
-STYLES.archGear = (W) => arch(W, { pier: 0.1, band: 0.45, bandCol: W.def.color, deco: (H, t, sp, rise) => {
+STYLES.archHedge = (W) => arch(W, { mat: 'leaf', pier: 0.16, band: 0.9, deco: (H) => { for (let i = 0; i < 7; i++) dot(0.15 + i * 0.12, front_d(), H * 0.62 + Math.sin(i / 6 * Math.PI) * H * 0.3, 0.9, U.shade(W.def.color, 1.35)); } });
+STYLES.archBrick = (W) => arch(W, { mat: 'brick', key: true, capCol: U.shade(W.def.trim, 0.95), deco: (H, t) => { const segs = []; for (let h = 0.4; h < H * 0.6; h += 0.4) segs.push(0, h, 0.13, h, 0.87, h, 1, h); lines(segs, front_d(), U.shade(W.def.color, sideF() * 0.8), 0.5); } });
+STYLES.archGear = (W) => arch(W, { mat: 'metal', pier: 0.1, band: 0.45, bandCol: W.def.color, deco: (H, t, sp, rise) => {
 for (const s of [0.05, 0.95]) for (let h = 0.6; h < H - 0.6; h += 0.9) dot(s, front_d(), h, 0.9, W.def.trim);
 const d = front_d(); dot(0.5, d, sp + rise + 0.9, 3, U.shade(W.def.trim, 0.8)); dot(0.5, d, sp + rise + 0.9, 1.6, W.def.trim); dot(0.5, d, sp + rise + 0.9, 0.6, '#2a2c32');
 } });
-STYLES.archReef = (W) => arch(W, { pier: 0.15, band: 0.7, deco: (H, t, sp, rise) => { const d = front_d(); for (let i = 0; i < 9; i++) dot(0.1 + i * 0.1, d, sp + rise * Math.sin(Math.PI * i / 8) + 0.9 + (i & 1) * 0.3, 1.1, i % 3 ? W.def.trim : '#f6d2c8'); } });
+STYLES.archReef = (W) => arch(W, { mat: 'speck', pier: 0.15, band: 0.7, deco: (H, t, sp, rise) => { const d = front_d(); for (let i = 0; i < 9; i++) dot(0.1 + i * 0.1, d, sp + rise * Math.sin(Math.PI * i / 8) + 0.9 + (i & 1) * 0.3, 1.1, i % 3 ? W.def.trim : '#f6d2c8'); } });
 STYLES.archStory = (W) => arch(W, { pier: 0.12, band: 0.5, bandCol: W.def.trim, deco: (H, t, sp, rise) => { const d = front_d(); const cs = ['#f6e05a', '#ffffff', '#8ac2e8']; for (let i = 0; i < 11; i++) dot(0.12 + i * 0.076, d, sp + rise * Math.sin(Math.PI * i / 10) + 0.55, 1, cs[i % 3]); } });
-STYLES.archStar = (W) => arch(W, { pier: 0.11, band: 0.5, deco: (H, t, sp, rise) => { const d = front_d(); for (const s of [0.055, 0.945]) { const segs = [s, 0.4, s, H - rise * 0.4 - 0.3]; lines(segs, d, W.def.trim, 1.2); } dot(0.5, d, sp + rise + 0.9, 1.4, '#ff5040'); } });
+STYLES.archStar = (W) => arch(W, { mat: 'metal', pier: 0.11, band: 0.5, deco: (H, t, sp, rise) => { const d = front_d(); for (const s of [0.055, 0.945]) { const segs = [s, 0.4, s, H - rise * 0.4 - 0.3]; lines(segs, d, W.def.trim, 1.2); } dot(0.5, d, sp + rise + 0.9, 1.4, '#ff5040'); } });
 STYLES.archSpooky = (W) => arch(W, { pier: 0.08, band: 0.35, deco: (H, t, sp, rise) => {
 const d = front_d(), segs = [];
 for (let i = 1; i < 12; i++) { const s = 0.08 + i * 0.84 / 12, top = sp + rise * Math.sin(Math.PI * (s - 0.08) / 0.84); segs.push(s, 0, s, top); }
 lines(segs, d, W.def.color, 0.7);
 for (const s of [0.04, 0.96]) dot(s, d, H - rise * 0.4 + 0.3, 1.4, '#9a5ad8');
 } });
-STYLES.archJungle = (W) => arch(W, { flat: true, pier: 0.16, band: 0.7, key: true, deco: (H) => { const d = front_d(); for (let i = 0; i < 12; i++) dot(0.08 + i * 0.08, d, H - 0.5 - Math.abs(Math.sin(i * 1.7)) * 1.6, 0.8, i & 1 ? '#3f7a32' : '#5a9a3a'); } });
+STYLES.archJungle = (W) => arch(W, { mat: 'brick', flat: true, pier: 0.16, band: 0.7, key: true, deco: (H) => { const d = front_d(); for (let i = 0; i < 12; i++) dot(0.08 + i * 0.08, d, H - 0.5 - Math.abs(Math.sin(i * 1.7)) * 1.6, 0.8, i & 1 ? '#3f7a32' : '#5a9a3a'); } });
 
 STYLES.pipes = (W) => {   // iron posts, two brass-jointed pipes
 const H = W.VH, t = W.t, C = W.def.color, Kc = W.def.trim;
@@ -32161,7 +33078,9 @@ layers(() => { prism(0, 1, 0, t * 0.6, H * 0.35, H * 0.35 + 0.22, C); prism(0, 1
 };
 STYLES.planter = (W) => {   // a low trough of the piece's colour, flowers along the top
 const H = W.VH, t = W.t, C = W.def.color;
+W.mat = 'plank'; W.topMat = 'gravel';
 prism(0, 1, 0, t, 0, H * 0.55, C, 1, U.shade('#6c4c32', 1));
+W.mat = W.topMat = null;
 if (!W.lod) return;
 const cs = ['#e8342c', '#f4f4f4', '#f6d02c', '#a050d8'];
 for (let i = 0; i < 9; i++) { dot((i + 0.5) / 9, t * 0.5, H * 0.55 + 0.4 + (i & 1) * 0.25, 1.6, '#3f8a2e'); dot((i + 0.5) / 9, t * 0.5, H * 0.55 + 0.7 + (i & 1) * 0.25, 0.9, cs[i % 4]); }
@@ -32318,8 +33237,10 @@ board(b, x, y, r, broken) {
 const I = isoAt(b, x, y, 0), [bx, by] = I.P(0, 0, 0), K = ramp('#4a4f5c');
 b.rect(bx - 18, by - (broken ? 30 : 48), 4, broken ? 30 : 48, (px) => K[px === bx - 18 ? 5 : 3]);
 b.rect(bx + 14, by - 48, 4, 48, (px) => K[px === bx + 14 ? 5 : 3]);
-if (broken) { b.tline(bx - 18, by - 10, bx + 22, by - 28, 22, pkc('#2a2d3a')); return; }
-b.rect(bx - 24, by - 58, 48, 30, pkc('#2a2d3a'));
+
+const P = ramp('#2a2d3a');
+if (broken) { b.tline(bx - 18, by - 10, bx + 22, by - 28, 22, (px, py) => { const h = hn(px >> 1, py >> 1, 3); return P[h < 0.2 ? 3 : h > 0.88 ? 7 : h > 0.7 ? 6 : 5]; }); return; }
+b.rect(bx - 24, by - 58, 48, 30, (px, py) => P[((px - bx) >> 1) & 1 && ((py - by) >> 1) & 1 ? 6 : 4]);
 b.rect(bx - 24, by - 58, 48, 2, pkc('#f0c83a')); b.rect(bx - 24, by - 30, 48, 2, pkc('#f0c83a'));
 b.rect(bx - 24, by - 58, 2, 30, pkc('#f0c83a')); b.rect(bx + 22, by - 58, 2, 30, pkc('#f0c83a'));
 b.rect(bx - 26, by - 64, 52, 6, (px, py) => ramp('#d8402a')[py === by - 64 ? 6 : 4]);
@@ -32881,6 +33802,16 @@ white: '#f4f1e8', cream: '#efe2c0', bulb: '#fff3a0', bulbOff: '#b8a870', red: '#
 paving: '#c9b894', hedgeFloor: '#c6ae80', smoke: '#6c6c70',
 };
 
+const TX = C.tex || null;
+const MATOF = {
+[PAL.concrete]: 'speck', [PAL.stone]: 'speck', [PAL.paving]: 'paving', [PAL.hedgeFloor]: 'gravel',
+[PAL.wood]: 'plank', [PAL.woodDark]: 'plank', [PAL.glass]: 'glass', [PAL.metal]: 'metal', [PAL.steel]: 'metal',
+'#7aa050': 'grass', '#3f4a38': 'grass',
+};
+
+
+const PLANK = { mat: 'plank' }, SHINGLE = { mat: 'shingle' };
+
 const optVal = (r, key, dflt) => Math.max(1, Math.round(r.cycles || dflt));
 function runS(p, a) {
 p = sat(p); a = a || 0.15;
@@ -32948,6 +33879,7 @@ if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
 }
 ctx.closePath();
 bbAdd(x0, y0, x1, y1);
+this.pa = (x1 - x0) * (y1 - y0);
 },
 
 face(p, col, o) {
@@ -32972,7 +33904,7 @@ this.path(p);
 const ctx = this.ctx;
 const al = o && o.alpha != null ? o.alpha : 1;
 if (al !== 1) ctx.globalAlpha *= al;
-ctx.fillStyle = shd(col, f); ctx.fill();
+this.fillN(col, f, o && o.mat, nx, ny, nz);
 if (o && o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = Math.max(0.5, (o.lw || 1) * this.zoom); ctx.stroke(); }
 if (al !== 1) ctx.globalAlpha /= al;
 return true;
@@ -32982,8 +33914,61 @@ fill(p, col, stroke, lw) {
 if (this.off) return;
 this.path(p);
 const ctx = this.ctx;
-if (col) { ctx.fillStyle = col; ctx.fill(); }
+if (col) {
+if (!TX || typeof col !== 'string' || col[0] !== '#') { ctx.fillStyle = col; ctx.fill(); } else {
+let nx = 0, ny = 0, nz = 0;
+for (let i = 0, n = p.length; i < n; i += 3) {
+const j = (i + 3) % n;
+nx += (p[i + 1] - p[j + 1]) * (p[i + 2] + p[j + 2]); ny += (p[i + 2] - p[j + 2]) * (p[i] + p[j]); nz += (p[i] - p[j]) * (p[i + 1] + p[j + 1]);
+}
+this.fillN(col, 1, null, nx, ny, nz);
+}
+}
 if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, (lw || 1) * this.zoom); ctx.stroke(); }
+},
+
+
+
+
+
+
+
+
+
+
+fillM(col, f, mat, kind, hx, hy) {
+const ctx = this.ctx;
+ctx.fillStyle = shd(col, f); ctx.fill();
+if (!this.ov || (this.pass === ANIM && this.small())) return;
+mat = mat || this.mat || MATOF[col] || 'grain';
+if (mat === 'none') return;
+if (kind === 2 && mat === 'plank') mat = 'deck';
+const pt = this.ov.get(mat, TX.SLOPED[mat] ? (kind === 2 ? TX.slopeOf(this.ax, this.ay) : TX.slopeOf(hx, hy)) : 0);
+if (pt) { ctx.fillStyle = pt; ctx.fill(); }
+},
+
+fillN(col, f, mat, nx, ny, nz) {
+const c = nz * nz / (nx * nx + ny * ny + nz * nz || 1);
+this.fillM(col, f, mat, c > 0.92 ? 2 : c > 0.08 ? 1 : 0, -ny * this.ax + nx * this.bx, -ny * this.ay + nx * this.by);
+},
+
+
+
+
+small() { return this.lod < 2 || this.pa * this.ds * this.ds < AREA_MIN; },
+
+tx(mat, col, kind, hx, hy) {
+if (!this.ov || (this.pass === ANIM && this.small())) return;
+mat = mat || this.mat || MATOF[col] || 'grain';
+if (mat === 'none') return;
+const pt = this.ov.get(mat, TX.SLOPED[mat] ? TX.slopeOf(hx, hy) : 0);
+if (pt) { this.ctx.fillStyle = pt; this.ctx.fill(); }
+},
+
+shadeOver(mat) {
+if (!this.ov || (this.cur && this.lod < 2)) return;
+const pt = this.ov.get(mat, 0);
+if (pt) { this.ctx.fillStyle = pt; this.ctx.fill(); }
 },
 
 box(a0, b0, h0, a1, b1, h1, col, o) {
@@ -32995,16 +33980,20 @@ const aF = sa > 0 ? a1 : a0, bF = sb > 0 ? b1 : b0, k = (o && o.k) || 1;
 const ctx = this.ctx, st = o && o.stroke, al = o && o.alpha != null ? o.alpha : 1;
 if (al !== 1) ctx.globalAlpha *= al;
 if (h1 > h0) {
+const m = o && o.mat;
+
+const wood = (m || this.mat || MATOF[col]) === 'plank', up = (h1 - h0) * this.vs * 0.5;
 this.path([aF, b0, h0, aF, b1, h0, aF, b1, h1, aF, b0, h1]);
-ctx.fillStyle = shd(col, this.lit(sa, 0, 0) * k); ctx.fill();
+this.fillM(col, this.lit(sa, 0, 0) * k, wood && (b1 - b0) * this.sb < up ? 'vgrain' : m, 0, this.bx, this.by);
 if (st) { ctx.strokeStyle = st; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
 this.path([a0, bF, h0, a1, bF, h0, a1, bF, h1, a0, bF, h1]);
-ctx.fillStyle = shd(col, this.lit(0, sb, 0) * k); ctx.fill();
+this.fillM(col, this.lit(0, sb, 0) * k, wood && (a1 - a0) * this.sa < up ? 'vgrain' : m, 0, this.ax, this.ay);
 if (st) ctx.stroke();
 }
 if (!o || o.top !== false) {
 this.path([a0, b0, h1, a1, b0, h1, a1, b1, h1, a0, b1, h1]);
-ctx.fillStyle = o && o.topColor ? o.topColor : shd(col, k); ctx.fill();
+if (o && o.topColor) this.fillM(o.topColor, 1, o.topMat || o.mat, 2);
+else this.fillM(col, k, o && o.mat, 2);
 if (st) { ctx.strokeStyle = st; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
 }
 if (al !== 1) ctx.globalAlpha /= al;
@@ -33022,10 +34011,10 @@ if (al !== 1) ctx.globalAlpha *= al;
 if (h1 > h0) {
 if (o && o.flat) ctx.fillStyle = shd(col, 0.9 * k);
 else {
+
+
 const mr = Math.max(rx, rx1, 0.5);
-const gr = ctx.createLinearGradient(x - mr, 0, x + mr, 0);
-gr.addColorStop(0, shd(col, 0.95 * k)); gr.addColorStop(0.3, shd(col, 1.05 * k)); gr.addColorStop(1, shd(col, 0.6 * k));
-ctx.fillStyle = gr;
+ctx.fillStyle = cylRamp(ctx, x - mr, x + mr, col, k);
 }
 ctx.beginPath();
 ctx.moveTo(x - rx1, y1); ctx.lineTo(x - rx, y0);
@@ -33033,23 +34022,28 @@ if (rx > 0) ctx.ellipse(x, y0, rx, ry, 0, Math.PI, 0, true); else ctx.lineTo(x, 
 ctx.lineTo(x + rx1, y1);
 if (rx1 > 0) ctx.ellipse(x, y1, rx1, ry1, 0, 0, Math.PI, true);
 ctx.closePath(); ctx.fill();
+this.pa = 2 * Math.max(rx, rx1) * (y0 - y1 + ry + ry1);
+this.tx(o && o.mat, col, 0, 1, 0);
 if (o && o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = Math.max(0.5, this.zoom * 0.7); ctx.stroke(); }
 }
 if (rx1 > 0 && (!o || o.top !== false)) {
 ctx.beginPath(); ctx.ellipse(x, y1, rx1, ry1, 0, 0, TAU);
-ctx.fillStyle = o && o.topColor ? o.topColor : shd(col, 1.08 * k); ctx.fill();
+this.pa = 4 * rx1 * ry1;
+if (o && o.topColor) this.fillM(o.topColor, 1, o.topMat || o.mat, 2);
+else this.fillM(col, 1.08 * k, o && o.mat, 2);
 }
 if (al !== 1) ctx.globalAlpha /= al;
 const mr = Math.max(rx, rx1);
 bbAdd(x - mr, y1 - ry1, x + mr, y0 + ry);
 },
 
-disc(a, b, h, r, col, stroke, lw) {
+disc(a, b, h, r, col, stroke, lw, mat) {
 if (this.off) return;
 const ctx = this.ctx, x = this.sx(a, b), y = this.sy(a, b, h), kk = 0.25 * SQ2 * this.rs;
 const rx = r * kk * this.hw, ry = r * kk * this.hh;
 ctx.beginPath(); ctx.ellipse(x, y, Math.max(rx, 0.1), Math.max(ry, 0.1), 0, 0, TAU);
-if (col) { ctx.fillStyle = col; ctx.fill(); }
+this.pa = 4 * rx * ry;
+if (col) { if (rx > 2 && typeof col === 'string' && col[0] === '#') this.fillM(col, 1, mat, 2); else { ctx.fillStyle = col; ctx.fill(); } }
 if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, (lw || 1) * this.zoom); ctx.stroke(); }
 bbAdd(x - rx, y - ry, x + rx, y + ry);
 },
@@ -33080,6 +34074,15 @@ bbAdd(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
 beam(a0, b0, h0, a1, b1, h1, col, w) {
 this.line(a0, b0, h0, a1, b1, h1, shd(col, 0.55), w + 1.2);
 this.line(a0, b0, h0, a1, b1, h1, col, w);
+
+if (this.off || this.cur || this.pass === ANIM || w < 1.8 || this.lod < 1) return;
+const ctx = this.ctx, x0 = this.sx(a0, b0), y0 = this.sy(a0, b0, h0), x1 = this.sx(a1, b1), y1 = this.sy(a1, b1, h1);
+let nx = y0 - y1, ny = x1 - x0;
+const l = Math.hypot(nx, ny) || 1, o = w * this.zoom * 0.25;
+nx /= l; ny /= l;
+if (ny > 0) { nx = -nx; ny = -ny; }
+ctx.beginPath(); ctx.moveTo(x0 + nx * o, y0 + ny * o); ctx.lineTo(x1 + nx * o, y1 + ny * o);
+ctx.strokeStyle = shd(col, 1.3); ctx.lineWidth = Math.max(0.5, w * this.zoom * 0.28); ctx.stroke();
 },
 
 beginSeg() { if (this.off) return; this.ctx.beginPath(); },
@@ -33129,7 +34132,7 @@ ca - P[0] + Q[0], cb - P[1] + Q[1], ch - P[2] + Q[2],
 ];
 const fc = cols ? cols[['px', 'nx', 'py', 'ny', 'pz', 'nz'][f]] || col : col;
 this.path(p);
-this.ctx.fillStyle = shd(fc, this.lit(na, nb, nh) * ((o && o.k) || 1)); this.ctx.fill();
+this.fillN(fc, this.lit(na, nb, nh) * ((o && o.k) || 1), o && o.mat, na, nb, nh);
 if (o && o.stroke) { this.ctx.strokeStyle = o.stroke; this.ctx.lineWidth = Math.max(0.5, this.zoom * 0.6); this.ctx.stroke(); }
 }
 },
@@ -33179,6 +34182,27 @@ ctx.fillStyle = col; ctx.fillText(str, 0, size * 0.04);
 ctx.restore();
 },
 };
+
+
+const AREA_MIN = 2000;
+const CYL_X = [0, 0.1, 0.36, 0.56, 0.74, 0.88, 1], CYL_F = [0.93, 1.05, 0.95, 0.84, 0.73, 0.63], CYL_N = CYL_F.length;
+
+
+
+const RAMPS = new Map();
+function cylRamp(ctx, x0, x1, col, k) {
+const key = col + '|' + k + '|' + x0 + '|' + x1;
+let gr = RAMPS.get(key);
+if (gr) return gr;
+if (RAMPS.size > 3000) RAMPS.clear();
+gr = ctx.createLinearGradient(x0, 0, x1, 0);
+for (let i = 0; i < CYL_N; i++) {
+const c = shd(col, CYL_F[i] * k);
+gr.addColorStop(CYL_X[i], c); gr.addColorStop(CYL_X[i + 1], c);
+}
+RAMPS.set(key, gr);
+return gr;
+}
 const FONT = 'Verdana, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
 
 
@@ -33188,7 +34212,7 @@ const FONT = 'Verdana, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", san
 
 Object.assign(G, {
 pen: null, rot: 0, sa: 1, sb: 1, vs: 1, rs: 1,
-pass: ALL, cur: 0, seen: false, off: false, occD: Infinity, ids: null,
+pass: ALL, cur: 0, seen: false, off: false, occD: Infinity, ids: null, ds: 1, mat: null, ov: null, pa: 0,
 set(p, fx, fy, sa, sb, vs, pass) {
 const rot = p.rot;
 this.pen = p; this.ctx = p.ctx; this.rot = rot; this.zoom = 1; this.hw = 32; this.hh = 16;
@@ -33203,6 +34227,7 @@ this.sa = sa; this.sb = sb; this.vs = vs; this.hu = 8 * vs; this.rs = Math.min(s
 
 const m = this.ctx.getTransform ? this.ctx.getTransform() : null, k = m ? Math.hypot(m.a, m.b) / dpr() : 1;
 this.lod = k >= 0.99 ? 2 : k >= 0.49 ? 1 : 0;
+this.ds = m ? Math.hypot(m.a, m.b) || 1 : 1; this.mat = null; this.ov = TX ? TX.overlays(this.ds) : null;
 this.items.length = 0; this.pass = pass; this.cur = 0; this.seen = false; this.occD = Infinity; this.ids = null;
 this.upd();
 return this;
@@ -33216,17 +34241,57 @@ mv(on) { this.cur = on ? 1 : 0; if (on) this.seen = true; this.upd(); },
 });
 
 
-function cone(G, a, b, r, h0, h1, n, c0, c1, rot, rTop) {
+
+
+function cone(G, a, b, r, h0, h1, n, c0, c1, rot, rTop, mat) {
 rTop = rTop || 0;
+const o = mat === 'canvas' || !mat ? CANVAS : { cull: true, mat };
+
+
+
+const fab = o === CANVAS && G.ov && G.lod >= (G.cur ? 2 : 1);
+const L = fab ? [[], [], []] : null;
+let seams = 0;
 for (let i = 0; i < n; i++) {
 const t0 = rot + i * TAU / n, t1 = rot + (i + 1) * TAU / n;
 const c = Math.cos(t0), s = Math.sin(t0), c2 = Math.cos(t1), s2 = Math.sin(t1);
 const p = rTop > 0
 ? [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * rTop, b + s2 * rTop, h1, a + c * rTop, b + s * rTop, h1]
 : [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a, b, h1];
-G.face(p, i & 1 ? c1 : c0, { cull: true });
+if (!G.face(p, i & 1 ? c1 : c0, o) || !fab) continue;
+
+const strip = (u0, u1) => {
+const q = (u, top) => {
+const x = c + (c2 - c) * u, y = s + (s2 - s) * u, rr = top ? rTop : r;
+return [a + x * rr, b + y * rr, top ? h1 : h0];
+};
+const A = q(u0, false), B = q(u1, false), C2 = q(u1, true), D = q(u0, true);
+return [A[0], A[1], A[2], B[0], B[1], B[2], C2[0], C2[1], C2[2], D[0], D[1], D[2]];
+};
+L[0].push(strip(0, 0.2)); L[1].push(strip(0.58, 0.84)); L[2].push(strip(0.84, 1));
+if (!seams) G.beginSeg();
+seams++;
+G.seg(a + c * r, b + s * r, h0, a + c * rTop, b + s * rTop, h1);
+}
+if (!seams) return;
+subPaths(G, L[0]); G.shadeOver('lit1');
+subPaths(G, L[1]); G.shadeOver('shade1');
+subPaths(G, L[2]); G.shadeOver('shade2');
+G.endSeg('rgba(40,20,10,0.35)', 0.6);
+}
+
+function subPaths(G, list) {
+const ctx = G.ctx;
+ctx.beginPath();
+for (const p of list) {
+for (let i = 0; i < p.length; i += 3) {
+const x = G.sx(p[i], p[i + 1]), y = G.sy(p[i], p[i + 1], p[i + 2]);
+if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+}
+ctx.closePath();
 }
 }
+const CANVAS = { cull: true, mat: 'canvas' }, CANVAS_2 = { mat: 'canvas' }, SHINGLE_C = { cull: true, mat: 'shingle' }, CULL = { cull: true };
 
 function band(G, a, b, r, h0, h1, n, c0, c1, rot, o) {
 for (let i = 0; i < n; i++) {
@@ -33239,7 +34304,10 @@ G.face(p, i & 1 ? c1 : c0, { n: [nc, ns, 0], k: o && o.k });
 }
 }
 
-function valance(G, a, b, r, h0, drop, n, c0, c1, rot) {
+
+function valance(G, a, b, r, h0, drop, n, c0, c1, rot, mat) {
+const fab = (!mat || mat === 'canvas') && G.ov && G.lod >= (G.cur ? 2 : 1), under = fab ? [] : null;
+let hem = 0;
 for (let i = 0; i < n; i++) {
 const t0 = rot + i * TAU / n, t1 = rot + (i + 1) * TAU / n, tm = (t0 + t1) / 2;
 const nc = Math.cos(tm), ns = Math.sin(tm);
@@ -33247,8 +34315,60 @@ if (G.facing(nc, ns, 0) <= 0) continue;
 const c = Math.cos(t0), s = Math.sin(t0), c2 = Math.cos(t1), s2 = Math.sin(t1);
 const p = [a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * r, b + s2 * r, h0 - drop * 0.55,
 a + nc * r, b + ns * r, h0 - drop, a + c * r, b + s * r, h0 - drop * 0.55];
-G.face(p, i & 1 ? c1 : c0, { n: [nc, ns, 0] });
+if (!G.face(p, i & 1 ? c1 : c0, { n: [nc, ns, 0], mat: mat || 'canvas' }) || !fab) continue;
+const hu = h0 - drop * 0.22;
+under.push([a + c * r, b + s * r, h0, a + c2 * r, b + s2 * r, h0, a + c2 * r, b + s2 * r, hu, a + c * r, b + s * r, hu]);
+if (!hem) G.beginSeg();
+hem++;
+const e = drop * 0.1;
+G.seg(a + c * r, b + s * r, h0 - drop * 0.55 + e, a + nc * r, b + ns * r, h0 - drop + e);
+G.seg(a + nc * r, b + ns * r, h0 - drop + e, a + c2 * r, b + s2 * r, h0 - drop * 0.55 + e);
 }
+if (!hem) return;
+subPaths(G, under); G.shadeOver('shade2');
+G.endSeg('rgba(255,250,235,0.55)', 0.6);
+}
+
+
+
+
+
+
+
+
+
+
+const CAN = new Map(), CAN_NB = 12, CAN_BYTES = 12 << 20, CAN_FRAME = 2;
+let canBytes = 0, canFrame = -1, canMade = 0, canGen = 0;
+function canopy(G, key, th, n, r, lo, hi, H, fn) {
+if (G.off) return;
+const ctx = G.ctx, m = ctx.getTransform ? ctx.getTransform() : null;
+if (!G.cur || G.lod < 2 || !m || m.b || m.c || !GM.gfx || !GM.gfx.makeCanvas) { fn(G, th, H); return; }
+const per = 2 * TAU / n, st = per / CAN_NB, step = Math.round((((th % per) + per) % per) / st) % CAN_NB;
+const ds = m.a, k = key + '|' + G.rot + '|' + G.fx + ',' + G.fy + '|' + G.sa + ',' + G.sb + ',' + G.vs + '|' + Math.round(ds * 64) + '|' + step;
+
+const kk = 0.25 * SQ2 * G.rs, rx = r * kk * G.hw + 3, ry = r * kk * G.hh + 3;
+const x0 = -rx, y0 = -hi * G.hu - 3, w = 2 * rx, h = (hi - lo) * G.hu + ry + 6;
+let e = CAN.get(k);
+if (e) { CAN.delete(k); CAN.set(k, e); } else {
+if (GM.sprites && GM.sprites.inFrame && GM.sprites.inFrame()) {
+const fr = GM.sprites.frame;
+if (fr !== canFrame) { canFrame = fr; canMade = 0; }
+if (canMade >= CAN_FRAME) { fn(G, th, H); return; }
+canMade++;
+}
+const cw = Math.ceil(w * ds), ch = Math.ceil(h * ds), cv = GM.gfx.makeCanvas(cw, ch), c2 = cv.getContext('2d');
+c2.setTransform(ds, 0, 0, ds, -x0 * ds, -y0 * ds);
+const sv = [G.ctx, G.cur, G.pass, G.off, G.ox, G.oy];
+G.ctx = c2; G.cur = 0; G.pass = ALL; G.off = false; G.ox = 0; G.oy = 0;
+try { fn(G, step * st, 0); } finally { G.ctx = sv[0]; G.cur = sv[1]; G.pass = sv[2]; G.off = sv[3]; G.ox = sv[4]; G.oy = sv[5]; }
+e = { cv, b: cw * ch * 4 };
+CAN.set(k, e); canBytes += e.b; canGen++;
+for (const [q, v] of CAN) { if (canBytes <= CAN_BYTES) break; CAN.delete(q); canBytes -= v.b; }
+}
+
+const dx = Math.round(m.a * (G.ox + x0) + m.e), dy = Math.round(m.d * (G.oy + y0 - H * G.hu) + m.f);
+ctx.drawImage(e.cv, (dx - m.e) / m.a, (dy - m.f) / m.d, e.cv.width / ds, e.cv.height / ds);
 }
 
 function bulbs(G, a, b, r, h, n, rot, chase) {
@@ -33368,8 +34488,10 @@ G.cyl(0, 0, 1.0, 1.3, 1.3, PAL.gold, { top: false });
 }
 });
 G.flush();
-cone(G, 0, 0, 6.05, 6.5, 8.7, 16, c[0], PAL.white, th);
-valance(G, 0, 0, 6.05, 6.5, 0.8, 16, c[1], c[0], th);
+canopy(G, 'car|' + c[0] + c[1], th, 16, 6.1, 5.7, 8.7, 0, (G, t) => {
+cone(G, 0, 0, 6.05, 6.5, 8.7, 16, c[0], PAL.white, t);
+valance(G, 0, 0, 6.05, 6.5, 0.8, 16, c[1], c[0], t);
+});
 bulbs(G, 0, 0, 6.08, 6.05, 16, th, running ? Math.floor(e.rt * 6) % 3 : -1);
 G.ball(0, 0, 8.9, 0.35, PAL.gold);
 flag(G, 0, 0, 10.0, 1.3, c[1], e.rt, 0.6);
@@ -33473,7 +34595,7 @@ const deckVis = G.facing(up[0], up[1], up[2]) > 0;
 const nearSide = G.facing(side[0], side[1], side[2]) > 0 ? 1 : -1;
 const P = [];
 for (let i = 0; i <= NS; i++) { const row = []; for (let j = 0; j < 5; j++) row.push(sp(i, j)); P.push(row); }
-const quad = (A, B, C, D, col, k, cull) => G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { cull, k });
+const quad = (A, B, C, D, col, k, cull) => G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { cull, k, mat: o.hullMat });
 
 const farJ = nearSide > 0 ? 4 : 0;
 const deckAt = (i, sgn) => tf(S_(i), sgn * secW[i] * 0.92, 0);
@@ -33482,7 +34604,8 @@ for (let i = 0; i < NS; i++) quad(P[i][farJ], P[i + 1][farJ], deckAt(i + 1, farJ
 const dp = [];
 for (let i = 0; i <= NS; i++) { const q = deckAt(i, 1); dp.push(q[0], q[1], q[2]); }
 for (let i = NS; i >= 0; i--) { const q = deckAt(i, -1); dp.push(q[0], q[1], q[2]); }
-G.face(dp, o.deck, { n: up });
+
+G.face(dp, o.deck, { n: up, mat: 'grain' });
 if (G.lod >= 2) {
 G.beginSeg();
 for (let k = -2; k <= 2; k++) {
@@ -33506,7 +34629,7 @@ const mid = tf((S_(i) + S_(i + 1)) / 2, 0, (secY[i] + secK[i]) / 2);
 const fa = (A[0] + C[0]) / 2 - mid[0], fb = (A[1] + C[1]) / 2 - mid[1], fh = (A[2] + C[2]) / 2 - mid[2];
 if (na * fa + nb * fb + nh * fh < 0) { na = -na; nb = -nb; nh = -nh; }
 if (G.facing(na, nb, nh) <= 0) continue;
-G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { n: [na, nb, nh] });
+G.face([A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], D[0], D[1], D[2]], col, { n: [na, nb, nh], mat: o.hullMat });
 }
 }
 
@@ -33575,7 +34698,7 @@ G.line(b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], PAL.woodDark, 1.2);
 };
 boat(G, {
 L: 6.6, W: 2.0, sheer: 1.5, gun: 0.5, depth: 2.0, tf, tn,
-hull: c[0], hull2: shd(c[0], 0.82), inner: shd(c[0], 0.7), deck: PAL.wood, stripe: c[1], shields: true,
+hull: c[0], hull2: shd(c[0], 0.82), inner: shd(c[0], 0.7), deck: PAL.wood, stripe: c[1], shields: true, hullMat: 'plank',
 onDeck: deckRiders,
 });
 
@@ -33637,7 +34760,7 @@ G.line(0, -3.6, HP_, 0, 3.6, HP_, PAL.dark, 2.6);
 const inv = Math.abs(al) > 1.9;
 boat(G, {
 L: 4.4, W: 1.8, sheer: 0.7, gun: 0.55, depth: 1.5, tf, tn,
-hull: c[0], hull2: shd(c[0], 0.8), inner: PAL.dark, deck: '#8a8f98', stripe: c[1], shields: false,
+hull: c[0], hull2: shd(c[0], 0.8), inner: PAL.dark, deck: '#8a8f98', stripe: c[1], shields: false, hullMat: 'metal',
 onDeck: inv ? null : () => {
 for (let row = 0; row < 3; row++) {
 const s = -2.6 + row * 2.6;
@@ -33733,7 +34856,7 @@ const running = P[0] === 1, t = P[1] / (running ? 8 : 3);
 G.box(-5.7, -5.7, 0, 5.7, 5.7, 0.35, '#5a5a5e', { topColor: '#3f4a38' });
 const wallC = c[0], trim = c[2];
 const house = () => {
-G.box(-4.8, -4.6, 0.35, 2.2, 3.4, 5.2, wallC);
+G.box(-4.8, -4.6, 0.35, 2.2, 3.4, 5.2, wallC, PLANK);
 
 if (G.lod >= 1) {
 const aF = G.ga > 0 ? 2.2 : -4.8, bF = G.gb > 0 ? 3.4 : -4.6, sa = G.ga > 0 ? 1 : -1, sb = G.gb > 0 ? 1 : -1;
@@ -33751,10 +34874,10 @@ G.fill([2.22, -2.3, 0.35, 2.22, -1.1, 0.35, 2.22, -1.1, 2.4, 2.22, -1.7, 2.8, 2.
 }
 
 const ra = -1.3, rh = 8.1, e0 = 2.7, e1 = -5.3, eh = 5.0;
-const gab = side => { const bb = side > 0 ? 3.4 : -4.6; G.face([2.2, bb, 5.2, -4.8, bb, 5.2, ra, bb, rh - 0.3], wallC, { cull: false, n: [0, side, 0] }); };
+const gab = side => { const bb = side > 0 ? 3.4 : -4.6; G.face([2.2, bb, 5.2, -4.8, bb, 5.2, ra, bb, rh - 0.3], wallC, { cull: false, n: [0, side, 0], mat: 'plank' }); };
 if (G.gb > 0) gab(1); else gab(-1);
 const back = [e1, -5.0, eh, ra, -5.0, rh, ra, 3.8, rh, e1, 3.8, eh], front = [e0, -5.0, eh, ra, -5.0, rh, ra, 3.8, rh, e0, 3.8, eh];
-if (G.ga > 0) { G.face(back, c[1]); G.face(front, c[1]); } else { G.face(front, c[1]); G.face(back, c[1]); }
+if (G.ga > 0) { G.face(back, c[1], SHINGLE); G.face(front, c[1], SHINGLE); } else { G.face(front, c[1], SHINGLE); G.face(back, c[1], SHINGLE); }
 if (G.lod >= 2) {
 G.beginSeg();
 for (let k = 1; k < 4; k++) { const u = k / 4; for (const ea of [e0, e1]) { const a = ea + (ra - ea) * u, h = eh + (rh - eh) * u; G.seg(a, -5.0, h, a, 3.8, h); } }
@@ -33765,7 +34888,7 @@ G.line(ra, -5.0, rh, ra, 3.8, rh, shd(c[1], 1.4), 1);
 G.box(-3.4, 1.4, 6.3, -2.6, 2.2, 8.9, '#6a5a58');
 };
 const tower = () => {
-G.box(2.9, 1.7, 0.35, 5.3, 4.6, 6.2, shd(wallC, 1.1));
+G.box(2.9, 1.7, 0.35, 5.3, 4.6, 6.2, shd(wallC, 1.1), PLANK);
 if (G.lod >= 1) {
 const aF = G.ga > 0 ? 5.3 : 2.9, bF = G.gb > 0 ? 4.6 : 1.7, sa = G.ga > 0 ? 1 : -1, sb = G.gb > 0 ? 1 : -1;
 G.fill([aF + sa * 0.02, 2.7, 3.6, aF + sa * 0.02, 3.6, 3.6, aF + sa * 0.02, 3.6, 5.0, aF + sa * 0.02, 2.7, 5.0], windowGlow(9, t, running), shd(trim, 0.6), 0.8);
@@ -33851,7 +34974,7 @@ draw(G, P, r, c, e) {
 const gt = P[0], walkers = P[1], m = mazeOf(r.id | 0), n = m.n, A = 10, cs = 2 * A / n, T = 0.32, HH = 2.3;
 G.box(-A, -A, 0, A, A, 0.2, PAL.concrete, { topColor: PAL.hedgeFloor });
 const top = U.mix(c[0], c[1], 0.45), side = c[0];
-const hedge = (a0, b0, a1, b1, k) => G.box(a0, b0, 0.2, a1, b1, 0.2 + HH, side, { topColor: shd(top, 1 + (hash(k, 3) - 0.5) * 0.12) });
+const hedge = (a0, b0, a1, b1, k) => G.box(a0, b0, 0.2, a1, b1, 0.2 + HH, side, { topColor: shd(top, 1 + (hash(k, 3) - 0.5) * 0.12), mat: 'leaf' });
 const waWall = (i, j) => { const a = -A + i * cs; hedge(a - T, -A + j * cs - T, a + T, -A + (j + 1) * cs + T, i * 31 + j); };
 const wbWall = (i, j) => { const b = -A + j * cs; hedge(-A + i * cs - T, b - T, -A + (i + 1) * cs + T, b + T, i * 17 + j * 5 + 999); };
 const fa = G.ga > 0, fb = G.gb > 0;
@@ -34369,10 +35492,10 @@ G.ob(pt(0, 0, -0.55), sc(X, 2.7), sc(Y, 1.95), sc(Z, 0.75), c[0]);
 const nose = [[2.7, 1.95, 0.2], [2.7, -1.95, 0.2], [1.7, -1.8, 1.55], [1.7, 1.8, 1.55]];
 const cab = [pt(-2.7, -1.95, 0.2), pt(-2.7, 1.95, 0.2), pt(-2.5, 1.8, 1.55), pt(-2.5, -1.8, 1.55)];
 const nq = nose.map(q => pt(q[0], q[1], q[2]));
-const qf = (A, col) => G.face([A[0][0], A[0][1], A[0][2], A[1][0], A[1][1], A[1][2], A[2][0], A[2][1], A[2][2], A[3][0], A[3][1], A[3][2]], col, { cull: true });
+const qf = (A, col, mat) => G.face([A[0][0], A[0][1], A[0][2], A[1][0], A[1][1], A[1][2], A[2][0], A[2][1], A[2][2], A[3][0], A[3][1], A[3][2]], col, mat ? { cull: true, mat } : CULL);
 const sideQ = s => [pt(-2.7, s * 1.95, 0.2), pt(2.7, s * 1.95, 0.2), pt(1.7, s * 1.8, 1.55), pt(-2.5, s * 1.8, 1.55)];
 
-qf([nq[0], nq[1], nq[2], nq[3]].reverse(), '#23303e');
+qf([nq[0], nq[1], nq[2], nq[3]].reverse(), '#23303e', 'glass');
 qf(cab.reverse(), shd(c[0], 0.9));
 qf(sideQ(1).reverse(), c[0]);
 qf(sideQ(-1), c[0]);
@@ -34408,7 +35531,7 @@ const HB = 0.35, HT = 5.4;
 const wall = k => {
 const A0 = B[k], A1 = B[(k + 1) & 3], T1 = T[(k + 1) & 3], T0 = T[k];
 const p = [A0[0], A0[1], HB, A1[0], A1[1], HB, T1[0], T1[1], HT + (k === 1 ? 0.5 : 0), T0[0], T0[1], HT + (k === 0 ? 0.5 : 0)];
-if (!G.face(p, c[0], { cull: true })) return;
+if (!G.face(p, c[0], { cull: true, mat: 'plank' })) return;
 if (G.lod < 1) return;
 
 const at = (u, v) => [A0[0] + (A1[0] - A0[0]) * u + (T0[0] + (T1[0] - T0[0]) * u - A0[0] - (A1[0] - A0[0]) * u) * v,
@@ -34431,8 +35554,8 @@ const roofA = [e0[0][0], e0[0][1], HT + 0.4, ra0[0], ra0[1] - 0.5, ra0[2], ra1[0
 const roofB = [e0[1][0], e0[1][1], HT + 0.4, ra0[0], ra0[1] - 0.5, ra0[2], ra1[0], ra1[1] + 0.5, ra1[2], e0[2][0], e0[2][1], HT + 0.5];
 const gab0 = [T[0][0], T[0][1], HT + 0.5, T[1][0], T[1][1], HT, ra0[0], ra0[1], ra0[2] - 0.2];
 const gab1 = [T[3][0], T[3][1], HT, T[2][0], T[2][1], HT + 0.5, ra1[0], ra1[1], ra1[2] - 0.2];
-G.face(G.gb > 0 ? gab1 : gab0, c[0], { k: 0.95 });
-if (G.ga > 0) { G.face(roofA, c[1]); G.face(roofB, c[1]); } else { G.face(roofB, c[1]); G.face(roofA, c[1]); }
+G.face(G.gb > 0 ? gab1 : gab0, c[0], { k: 0.95, mat: 'plank' });
+if (G.ga > 0) { G.face(roofA, c[1], SHINGLE); G.face(roofB, c[1], SHINGLE); } else { G.face(roofB, c[1], SHINGLE); G.face(roofA, c[1], SHINGLE); }
 
 G.ob([ra1[0] - 1.3, ra1[1] - 0.8, ra1[2] + 0.2], [0.35, 0, 0.1], [0, 0.35, 0], [0.25, 0, 1.2], '#8a5a4a');
 G.mv(1);
@@ -34834,8 +35957,8 @@ const awning = () => {
 const n = 6, a0 = 1.1, a1 = 1.75, h0 = 2.62, h1 = 2.3;
 for (let i = 0; i < n; i++) {
 const b0 = -1.65 + i * 3.3 / n, b1 = b0 + 3.3 / n;
-G.face([a0, b0, h0, a1, b0, h1, a1, b1, h1, a0, b1, h0], i & 1 ? PAL.white : (o.awning || c[1]));
-if (G.lod >= 2) G.face([a1, b0, h1, a1, b1, h1, a1 + 0.02, (b0 + b1) / 2, h1 - 0.3], i & 1 ? PAL.white : (o.awning || c[1]), { n: [1, 0, 0] });
+G.face([a0, b0, h0, a1, b0, h1, a1, b1, h1, a0, b1, h0], i & 1 ? PAL.white : (o.awning || c[1]), CANVAS_2);
+if (G.lod >= 2) G.face([a1, b0, h1, a1, b1, h1, a1 + 0.02, (b0 + b1) / 2, h1 - 0.3], i & 1 ? PAL.white : (o.awning || c[1]), { n: [1, 0, 0], mat: 'canvas' });
 }
 };
 const frontStuff = () => {
@@ -34927,7 +36050,7 @@ ctx.fill();
 const rf = [1.5, -1.8, 2.45, -0.2, -1.8, ridge, -0.2, 1.8, ridge, 1.5, 1.8, 2.45], rb = [-1.9, -1.8, 2.45, -0.2, -1.8, ridge, -0.2, 1.8, ridge, -1.9, 1.8, 2.45];
 const gs = G.gb > 0 ? 1.6 : -1.6;
 G.face([1.2, gs, 2.5, -1.6, gs, 2.5, -0.2, gs, ridge - 0.1], c[0], { n: [0, Math.sign(gs), 0] });
-if (G.ga > 0) { G.face(rb, c[2]); G.face(rf, c[2]); } else { G.face(rf, c[2]); G.face(rb, c[2]); }
+if (G.ga > 0) { G.face(rb, c[2], SHINGLE); G.face(rf, c[2], SHINGLE); } else { G.face(rf, c[2], SHINGLE); G.face(rb, c[2], SHINGLE); }
 
 G.mv(1);
 if (G.off) return;
@@ -35004,7 +36127,7 @@ if (wood) {
 const rf = [1.55, -2.05, 3.1, 0, -2.05, 4.7, 0, 2.05, 4.7, 1.55, 2.05, 3.1], rb = [-1.55, -2.05, 3.1, 0, -2.05, 4.7, 0, 2.05, 4.7, -1.55, 2.05, 3.1];
 G.box(-1.35, -1.95, 3.0, 1.35, 1.95, 3.15, trim);
 G.face([1.3, near * 1.9, 3.15, -1.3, near * 1.9, 3.15, 0, near * 1.9, 4.55], trim, { n: [0, near, 0] });
-if (G.ga > 0) { G.face(rb, roof); G.face(rf, roof); } else { G.face(rf, roof); G.face(rb, roof); }
+if (G.ga > 0) { G.face(rb, roof, SHINGLE); G.face(rf, roof, SHINGLE); } else { G.face(rf, roof, SHINGLE); G.face(rb, roof, SHINGLE); }
 if (cat === 'transport' && G.lod >= 1) { G.disc(0, near * 1.92, 3.75, 0.5, '#f8f4e8', PAL.dark, 0.8); G.line(0, near * 1.93, 3.75, 0, near * 1.93, 4.05, PAL.dark, 0.8); G.line(0, near * 1.93, 3.75, 0.2, near * 1.93, 3.75, PAL.dark, 0.8); }
 else flag(G, 0, 0, 5.9, 1.0, trim, G.rt, 0.7);
 } else if (cat === 'coaster') {
@@ -35031,7 +36154,7 @@ const sideL = [1.5, -2.0, 3.35, -1.5, -2.0, 3.35, -1.5, -2.0, 4.6], sideR = [1.5
 const back = [-1.5, -2.0, 3.35, -1.5, 2.0, 3.35, -1.5, 2.0, 4.6, -1.5, -2.0, 4.6];
 if (G.ga < 0) G.face(back, shd(roof, 0.85), { n: [-1, 0, 0] });
 G.face(G.gb > 0 ? sideR : sideL, shd(roof, 0.9), { n: [0, G.gb > 0 ? 1 : -1, 0] });
-G.face(top, roof, { n: [1.25, 0, 3] });
+G.face(top, roof, { n: [1.25, 0, 3], mat: 'metal' });
 if (G.lod >= 1) {
 for (const k of [-1.1, 0.1]) {
 const u0 = (k + 1.5) / 3, u1 = (k + 0.55 + 1.5) / 3, h0 = 3.36 + 1.25 * (1 - u0), h1 = 3.36 + 1.25 * (1 - u1);
@@ -35082,12 +36205,12 @@ if (G.ga > 0) G.fill([1.71, bc - 0.8, 1.3, 1.71, bc + 0.8, 1.3, 1.71, bc + 0.8, 
 else G.fill([-1.71, bc - 0.8, 1.3, -1.71, bc + 0.8, 1.3, -1.71, bc + 0.8, 2.5, -1.71, bc - 0.8, 2.5], '#34424e', '#7a5a34', 1.2);
 
 if (G.gb * side < 0) {
-for (let k = 0; k < 4; k++) { const a0 = -1.2 + k * 0.6; G.face([a0, wb, 3.0, a0 + 0.6, wb, 3.0, a0 + 0.6, wb - side * 0.7, 2.55, a0, wb - side * 0.7, 2.55], k & 1 ? PAL.white : RED); }
+for (let k = 0; k < 4; k++) { const a0 = -1.2 + k * 0.6; G.face([a0, wb, 3.0, a0 + 0.6, wb, 3.0, a0 + 0.6, wb - side * 0.7, 2.55, a0, wb - side * 0.7, 2.55], k & 1 ? PAL.white : RED, CANVAS_2); }
 }
 }
 
 const ap = [0, bc, 6.1], cs = [[-2.0, bc - 1.85], [2.0, bc - 1.85], [2.0, bc + 1.85], [-2.0, bc + 1.85]];
-for (let k = 0; k < 4; k++) { const A = cs[k], B = cs[(k + 1) & 3]; G.face([A[0], A[1], 3.4, B[0], B[1], 3.4, ap[0], ap[1], ap[2]], k & 1 ? PAL.white : RED, { cull: true }); }
+for (let k = 0; k < 4; k++) { const A = cs[k], B = cs[(k + 1) & 3]; G.face([A[0], A[1], 3.4, B[0], B[1], 3.4, ap[0], ap[1], ap[2]], k & 1 ? PAL.white : RED, CANVAS); }
 G.ball(0, bc, 6.25, 0.3, GOLD);
 
 if (G.lod >= 2) { const tb = side * 2.3; G.cyl(0.9, tb, 0.22, 1.2, 0.18, PAL.metal); G.line(0.9, tb, 1.1, 0.9, tb - side * 0.8, 1.1, PAL.metal, 1); }
@@ -35099,10 +36222,10 @@ G.box(-0.9, b - 0.8, 0.22, 0.9, b + 0.8, 1.1, shd(STONE, 0.86));
 if (G.lod >= 1) G.box(-0.78, b - 0.68, 4.2, 0.78, b + 0.68, 4.6, RED, { k: 1 });
 G.box(-0.95, b - 0.85, PH, 0.95, b + 0.85, PH + 0.45, RED);
 const t = PH + 0.45;
-G.face([-0.95, b - 0.85, t, 0.95, b - 0.85, t, 0, b, t + 1.6], RED, { cull: true });
-G.face([0.95, b - 0.85, t, 0.95, b + 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), { cull: true });
-G.face([0.95, b + 0.85, t, -0.95, b + 0.85, t, 0, b, t + 1.6], RED, { cull: true });
-G.face([-0.95, b + 0.85, t, -0.95, b - 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), { cull: true });
+G.face([-0.95, b - 0.85, t, 0.95, b - 0.85, t, 0, b, t + 1.6], RED, SHINGLE_C);
+G.face([0.95, b - 0.85, t, 0.95, b + 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), SHINGLE_C);
+G.face([0.95, b + 0.85, t, -0.95, b + 0.85, t, 0, b, t + 1.6], RED, SHINGLE_C);
+G.face([-0.95, b + 0.85, t, -0.95, b - 0.85, t, 0, b, t + 1.6], shd(RED, 1.05), SHINGLE_C);
 flag(G, 0, b, t + 3.1, 1.7, side > 0 ? '#3a8ad8' : '#f0c030', rt, 0.6);
 };
 const board = () => {
@@ -35201,7 +36324,7 @@ G.rider(a + Math.cos(w) * 0.5, b + Math.sin(w) * 0.5, 1.75, r.id | 0, i * 3 + k,
 }
 G.push(0, () => {
 G.cyl(0, 0, 0.45, 2.4, 1.15, c[1]);
-cone(G, 0, 0, 1.7, 2.4, 4.0, 10, c[0], PAL.white, th);
+canopy(G, 'cup|' + c[0], th, 10, 1.75, 2.4, 4.0, 0, (G, t) => cone(G, 0, 0, 1.7, 2.4, 4.0, 10, c[0], PAL.white, t));
 G.ball(0, 0, 4.2, 0.3, PAL.gold);
 });
 G.flush();
@@ -35241,10 +36364,13 @@ if (((i * 7) % 16) < riders) G.rider(a, b, h1 + 0.75, r.id | 0, i, t + HP, v > 0
 });
 }
 G.flush();
-G.cyl(0, 0, TOP - 0.2, TOP + 0.9, 3.3, c[0], { top: false });
-if (G.lod >= 1) band(G, 0, 0, 3.31, TOP - 0.2, TOP + 0.9, 16, c[0], PAL.white, th, { k: 1 });
-cone(G, 0, 0, 3.5, TOP + 0.9, TOP + 3.2, 16, c[1], c[0], th);
-valance(G, 0, 0, 3.5, TOP + 0.9, 0.6, 16, c[0], c[1], th);
+canopy(G, 'swg|' + c[0] + c[1], th, 16, 3.55, 10.2, 14.2, TOP - 11, (G, t, H) => {
+const T0 = 11 + H;
+G.cyl(0, 0, T0 - 0.2, T0 + 0.9, 3.3, c[0], { top: false });
+if (G.lod >= 1) band(G, 0, 0, 3.31, T0 - 0.2, T0 + 0.9, 16, c[0], PAL.white, t, { k: 1 });
+cone(G, 0, 0, 3.5, T0 + 0.9, T0 + 3.2, 16, c[1], c[0], t);
+valance(G, 0, 0, 3.5, T0 + 0.9, 0.6, 16, c[0], c[1], t);
+});
 bulbs(G, 0, 0, 3.52, TOP + 0.4, 16, th, P[3]);
 G.ball(0, 0, TOP + 3.4, 0.3, PAL.gold);
 },
@@ -35344,7 +36470,7 @@ swing: { art: 'swing' },
 slide: { art: 'slide' },
 bumper: { art: 'bumper', sb: 0.75, front: true },
 ferris: { art: 'ferris', front: true },
-maze: { art: 'maze', sa: 0.8, sb: 0.8 },
+maze: { art: 'maze', sa: 0.8, sb: 0.8, up: 20 },
 haunted: { art: 'haunted', front: true },
 lookout: { art: 'lookout', sa: 2 / 3, sb: 2 / 3, vs: 44 / 41 },
 ship: { art: 'ship', sb: 2 / 3, front: true },
@@ -35396,6 +36522,13 @@ EV.rt = t; EV.gt = t; EV.lod = G.lod; EV.running = !!a.run;
 RR.mode = (spec.modes && spec.modes[a.mode]) || a.mode; RR.cycles = a.cycles;
 G.ids = a.ids;
 }
+
+
+
+
+
+
+if (pass === ANIM) { p.ctx.lineCap = 'butt'; p.ctx.lineJoin = 'round'; }
 if (spec.pad && pass === BASE) {
 const w = o.type.w * 2 / (spec.sa || 1), h = o.type.h * 2 / (spec.sb || 1);
 G.box(-w + 0.15, -h + 0.15, 0, w - 0.15, h - 0.15, 0.4, PAL.concrete, { k: 0.95 });
@@ -35418,10 +36551,15 @@ const OP = { BEGIN: 1, CLOSE: 2, MOVE: 3, LINE: 4, QUAD: 5, BEZ: 6, ARC: 7, ELL:
 SAVE: 14, RESTORE: 15, TRANSLATE: 16, ROTATE: 17, SCALE: 18, TRANSFORM: 19, FTEXT: 20, STEXT: 21, SET: 22, DASH: 23, IMAGE: 24, RIDER: 25 };
 const measure = (() => { let c = null; return (font, str) => { if (!c) c = document.createElement('canvas').getContext('2d'); c.font = font; return c.measureText(str); }; })();
 class Rec {
-constructor() { this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1; }
+constructor() {
+this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
+this.y0 = 0; this.y1 = 0; this.rot = 0; this.box = null; this.unb = 0;
+}
 
-begin(real, into) {
-this.real = real; this.stack.length = 0; this.free = 0; this.at = -1;
+begin(real, into, rot) {
+this.real = real; this.stack.length = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
+this.box = into && into.box ? into.box : [0, 0, 0, 0];
+this.box[0] = this.box[2] = 1e9; this.box[1] = this.box[3] = -1e9;
 if (into && into.ops) { this.ops = into.ops; this.objs = into.objs; this.span = into.span; this.ops.length = this.objs.length = this.span.length = 0; }
 else { this.ops = []; this.objs = []; this.span = []; }
 const st = this.st;
@@ -35436,25 +36574,45 @@ set_(k, v) { this.st[k] = v; this.ops.push(OP.SET, this.objs.length, this.objs.l
 
 
 x_(x0, x1) { if (x0 < this.x0) this.x0 = x0; if (x1 > this.x1) this.x1 = x1; }
+y_(y0, y1) { if (y0 < this.y0) this.y0 = y0; if (y1 > this.y1) this.y1 = y1; }
+
+box_(x0, x1, y0, y1) {
+if (this.free) { this.unb = 1; return; }
+const b = this.box;
+if (x0 < b[0]) b[0] = x0; if (x1 > b[1]) b[1] = x1; if (y0 < b[2]) b[2] = y0; if (y1 > b[3]) b[3] = y1;
+}
+
+reach_() {
+const lw = Math.max(1, this.st.lineWidth || 1);
+return (this.st.lineJoin === 'miter' ? lw * Math.max(1, this.st.miterLimit || 10) / 2 : lw) + 1;
+}
 close_() {
 if (this.at < 0) return;
 const w = Math.max(1, this.st.lineWidth || 1);
 this.span.push(this.at, this.free ? -1e9 : this.x0 - w, this.free ? 1e9 : this.x1 + w);
+if (this.x0 <= this.x1) { const r = this.reach_(); this.box_(this.x0 - r, this.x1 + r, this.y0 - r, this.y1 + r); }
 this.at = -1;
 }
-beginPath() { this.close_(); this.at = this.ops.length; this.x0 = 1e9; this.x1 = -1e9; this.ops.push(OP.BEGIN); }
+beginPath() { this.close_(); this.at = this.ops.length; this.x0 = this.y0 = 1e9; this.x1 = this.y1 = -1e9; this.ops.push(OP.BEGIN); }
 closePath() { this.ops.push(OP.CLOSE); }
-moveTo(x, y) { this.x_(x, x); this.ops.push(OP.MOVE, x, y); }
-lineTo(x, y) { this.x_(x, x); this.ops.push(OP.LINE, x, y); }
-quadraticCurveTo(a, b, x, y) { this.x_(Math.min(a, x), Math.max(a, x)); this.ops.push(OP.QUAD, a, b, x, y); }
-bezierCurveTo(a, b, c, d, x, y) { this.x_(Math.min(a, c, x), Math.max(a, c, x)); this.ops.push(OP.BEZ, a, b, c, d, x, y); }
-arc(x, y, r, a0, a1, ccw) { this.x_(x - r, x + r); this.ops.push(OP.ARC, x, y, r, a0, a1, ccw ? 1 : 0); }
-ellipse(x, y, rx, ry, rot, a0, a1, ccw) { const q = Math.max(rx, ry); this.x_(x - q, x + q); this.ops.push(OP.ELL, x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0); }
-rect(x, y, w, h) { this.x_(Math.min(x, x + w), Math.max(x, x + w)); this.ops.push(OP.RECT, x, y, w, h); }
+moveTo(x, y) { this.x_(x, x); this.y_(y, y); this.ops.push(OP.MOVE, x, y); }
+lineTo(x, y) { this.x_(x, x); this.y_(y, y); this.ops.push(OP.LINE, x, y); }
+quadraticCurveTo(a, b, x, y) { this.x_(Math.min(a, x), Math.max(a, x)); this.y_(Math.min(b, y), Math.max(b, y)); this.ops.push(OP.QUAD, a, b, x, y); }
+bezierCurveTo(a, b, c, d, x, y) { this.x_(Math.min(a, c, x), Math.max(a, c, x)); this.y_(Math.min(b, d, y), Math.max(b, d, y)); this.ops.push(OP.BEZ, a, b, c, d, x, y); }
+arc(x, y, r, a0, a1, ccw) { this.x_(x - r, x + r); this.y_(y - r, y + r); this.ops.push(OP.ARC, x, y, r, a0, a1, ccw ? 1 : 0); }
+ellipse(x, y, rx, ry, rot, a0, a1, ccw) { const q = Math.max(rx, ry); this.x_(x - q, x + q); this.y_(y - q, y + q); this.ops.push(OP.ELL, x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0); }
+rect(x, y, w, h) { this.x_(Math.min(x, x + w), Math.max(x, x + w)); this.y_(Math.min(y, y + h), Math.max(y, y + h)); this.ops.push(OP.RECT, x, y, w, h); }
 fill() { this.ops.push(OP.FILL); }
 stroke() { this.ops.push(OP.STROKE); }
-fillRect(x, y, w, h) { this.close_(); this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w), this.free ? 1e9 : Math.max(x, x + w)); this.ops.push(OP.FRECT, x, y, w, h); }
-strokeRect(x, y, w, h) { this.close_(); const lw = this.st.lineWidth || 1; this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w) - lw, this.free ? 1e9 : Math.max(x, x + w) + lw); this.ops.push(OP.SRECT, x, y, w, h); }
+fillRect(x, y, w, h) {
+this.close_(); this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w), this.free ? 1e9 : Math.max(x, x + w)); this.ops.push(OP.FRECT, x, y, w, h);
+this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+}
+strokeRect(x, y, w, h) {
+this.close_(); const lw = this.st.lineWidth || 1; this.span.push(this.ops.length, this.free ? -1e9 : Math.min(x, x + w) - lw, this.free ? 1e9 : Math.max(x, x + w) + lw); this.ops.push(OP.SRECT, x, y, w, h);
+const r = this.reach_();
+this.box_(Math.min(x, x + w) - r, Math.max(x, x + w) + r, Math.min(y, y + h) - r, Math.max(y, y + h) + r);
+}
 save() { this.stack.push([Object.assign({}, this.st), this.free]); this.ops.push(OP.SAVE); }
 restore() { const t = this.stack.pop(); if (t) { this.st = t[0]; this.free = t[1]; } this.ops.push(OP.RESTORE); }
 translate(x, y) { this.free = 1; this.ops.push(OP.TRANSLATE, x, y); }
@@ -35462,15 +36620,27 @@ rotate(a) { this.free = 1; this.ops.push(OP.ROTATE, a); }
 scale(x, y) { this.free = 1; this.ops.push(OP.SCALE, x, y); }
 transform(a, b, c, d, e, f) { this.free = 1; this.ops.push(OP.TRANSFORM, a, b, c, d, e, f); }
 end() { this.close_(); return this; }
-fillText(t, x, y) { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.FTEXT, this.objs.length, x, y); this.objs.push(String(t)); }
-strokeText(t, x, y) { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
+fillText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.FTEXT, this.objs.length, x, y); this.objs.push(String(t)); }
+strokeText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
 measureText(t) { return measure(this.st.font, t); }
 setLineDash(d) { this.ops.push(OP.DASH, this.objs.length); this.objs.push(d.slice()); }
-drawImage() { this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length); this.objs.push(Array.prototype.slice.call(arguments)); }
+drawImage() {
+this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length);
+const a = Array.prototype.slice.call(arguments), n = a.length;
+this.objs.push(a);
+
+const x = n >= 9 ? a[5] : a[1], y = n >= 9 ? a[6] : a[2], w = n >= 9 ? a[7] : n >= 5 ? a[3] : (a[0] && a[0].width) || 0, h = n >= 9 ? a[8] : n >= 5 ? a[4] : (a[0] && a[0].height) || 0;
+this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+}
 getTransform() { return this.real.getTransform(); }
 createLinearGradient(a, b, c, d) { return this.real.createLinearGradient(a, b, c, d); }
 createRadialGradient(a, b, c, d, e, f) { return this.real.createRadialGradient(a, b, c, d, e, f); }
-rider(x, y, z, id, lod, dir, kind, fr) { this.ops.push(OP.RIDER, x, y, z, id, lod ? 1 : 0, dir === undefined ? -1 : dir, kind, fr); }
+rider(x, y, z, id, lod, dir, kind, fr) {
+this.ops.push(OP.RIDER, x, y, z, id, lod ? 1 : 0, dir === undefined ? -1 : dir, kind, fr);
+
+const sx = I.sx(x, y, this.rot), sy = I.sy(x, y, z, this.rot);
+this.box_(sx - 12, sx + 12, sy - 26, sy + 12);
+}
 }
 for (const k of ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
 'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled']) {
@@ -35551,23 +36721,198 @@ function sameMatrix(m, q) { return q && m.a === q.a && m.b === q.b && m.c === q.
 
 
 const HOLD_MS = 25;
+
+
+
+
+
+
+
+
+
+
+
+/** false: every strip replays the record (for comparisons). */
+C.rideLayer = true;
+const LAYER_PX = 1 << 21;
+const LSTATE = ['fillStyle', 'strokeStyle', 'lineWidth', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled'];
+const layerStats = { painted: 0, drawn: 0, replayed: 0, canvases: 0, bytes: 0, dropped: 0 };
+
+
+
+
+
+const LAYER_IDLE = 300;
+const LAYERS = new Set();
+let layerSweep = -1;
+function layerBytes(d) {
+layerStats.bytes += d;
+if (GM.sprites && GM.sprites.reserve) GM.sprites.reserve('classic.rideLayers', layerStats.bytes);
+}
+function layerFree(Y) {
+if (Y.cv) { layerStats.canvases--; layerBytes(-Y.cv.width * Y.cv.height * 4); }
+Y.cv = Y.c = Y.pen = null; Y.ver = -1; Y.w = Y.h = 0;
+LAYERS.delete(Y);
+}
+function sweepLayers(fr) {
+if (fr === layerSweep) return;
+layerSweep = fr;
+for (const Y of LAYERS) if (fr - Y.used > LAYER_IDLE || fr < Y.used) { layerFree(Y); layerStats.dropped++; }
+}
+GM.events.on('mapReset', () => { for (const Y of LAYERS) layerFree(Y); });
+GM.events.on('skinChanged', () => { for (const Y of LAYERS) layerFree(Y); });
+function layer(L, p, m) {
+const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null, ctx = p.ctx;
+if (!C.rideLayer || !view || ctx !== view.ctx || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
+ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over' || !GM.gfx || !GM.gfx.makeCanvas) return false;
+const b = L.box;
+if (!(b[0] < b[1] && b[2] < b[3])) return true;
+
+let Y = L.lay;
+const fr = GM.sprites ? GM.sprites.frame : 0;
+sweepLayers(fr);
+if (!Y || !Y.cv || Y.ver !== L.ver || (Y.dirty && Y.fr !== fr)) {
+const dx0 = m.a * b[0] + m.e, dx1 = m.a * b[1] + m.e, dy0 = m.d * b[2] + m.f, dy1 = m.d * b[3] + m.f;
+
+const X0 = Math.floor(dx0 / 128) * 128, Y0 = Math.floor(dy0 / 64) * 64, w = Math.ceil(dx1) - X0, h = Math.ceil(dy1) - Y0;
+if (w <= 0 || h <= 0 || w * h > LAYER_PX) return false;
+if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ver: -1, dirty: false, fr: -1, used: fr };
+let cv = Y.cv;
+if (!cv || cv.width < w || cv.height < h || cv.width * cv.height > 4 * w * h + 65536) {
+if (cv) { layerStats.canvases--; layerBytes(-cv.width * cv.height * 4); }
+cv = Y.cv = GM.gfx.makeCanvas(Math.ceil(w / 64) * 64, Math.ceil(h / 32) * 32);
+Y.c = cv.getContext('2d'); Y.pen = null; Y.w = Y.h = 0;
+layerStats.canvases++; layerBytes(cv.width * cv.height * 4);
+LAYERS.add(Y);
+}
+const c = Y.c;
+c.setTransform(1, 0, 0, 1, 0, 0);
+c.clearRect(0, 0, Math.max(Y.w, w), Math.max(Y.h, h));
+
+for (let i = 0; i < LSTATE.length; i++) { const k = LSTATE[i], v = ctx[k]; if (c[k] !== v) c[k] = v; }
+c.setLineDash(ctx.getLineDash());
+c.setTransform(m.a, 0, 0, m.d, m.e - X0, m.f - Y0);
+Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ver = L.ver;
+if (!Y.pen || Y.pen.rot !== p.rot) Y.pen = I.pen(c, p.rot);
+const pen = Y.pen;
+const missed = GF.missed;
+GF.unclipped(function () { replay(null, L.ops, L.objs, pen, null); });
+Y.dirty = GF.missed !== missed; Y.fr = fr;
+layerStats.painted++;
+}
+Y.used = fr;
+
+const s = GF.strip();
+const u0 = Math.max(0, Math.floor(m.a * s.a + m.e) - Y.X0), u1 = Math.min(Y.w, Math.ceil(m.a * s.b + m.e) - Y.X0);
+if (u1 > u0) ctx.drawImage(Y.cv, u0, 0, u1 - u0, Y.h, (Y.X0 + u0 - m.e) / m.a, (Y.Y0 - m.f) / m.d, (u1 - u0) / m.a, Y.h / m.d);
+layerStats.drawn++;
+return true;
+}
+C.rideLayerStats = function () { return Object.assign({}, layerStats); };
+function draw(L, p, m) {
+if (layer(L, p, m)) return;
+layerStats.replayed++;
+replay(REC, L.ops, L.objs, p, L.span);
+}
+
+
+
+
+
+
+
+
+
+
+
+const TIMED = new Set(['carousel', 'haunted']);
+
+
+
+
+
+const CLOCK = {
+ferris: (e) => (e.running ? Math.floor(e.rt * 5) : 0),
+simulator: (e) => (e.running ? Math.floor(e.rt * 4) : 0),
+topSpin: (e) => (e.lod >= 2 ? Math.floor(e.rt * 6) : 0),
+launchTower: (e) => (e.lod >= 2 ? Math.floor(e.rt * 4) : 0),
+drop: (e) => (e.lod >= 2 ? Math.floor(e.rt * 8) : 0),
+};
+function lodOf(m) { const k = Math.hypot(m.a, m.b) / dpr(); return k >= 0.99 ? 2 : k >= 0.49 ? 1 : 0; }
+function poseOf(spec, a, lod) {
+const art = FLAT[spec.art];
+PH.running = !!a.run; PH.progress = a.run ? a.u : 0; PH.t = a.T / TPS; PH.dur = Math.max(1, a.total / TPS); PH.riders = a.n;
+EV.rt = EV.gt = a.t / TPS; EV.lod = lod; EV.running = !!a.run;
+RR.mode = (spec.modes && spec.modes[a.mode]) || a.mode; RR.cycles = a.cycles;
+return art.pose(RR, PH, EV);
+}
+function sameArr(x, y) {
+if (!x || !y || x.length !== y.length) return false;
+for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+return true;
+}
+
+function keyOf(L, spec, o, a, m) {
+const pose = poseOf(spec, a, lodOf(m)), ids = a.ids || [], ck = CLOCK[spec.art];
+if (ck) pose.push(ck(EV));
+const same = L.pose !== undefined && sameArr(pose, L.pose) && ids.length === L.kids.length && sameArr(ids, L.kids) &&
+a.mode === L.kmode && !!a.run === L.krun && o.c0 === L.kc0 && o.c1 === L.kc1 && o.c2 === L.kc2 && o.dir === L.kdir && canGen === L.kcg;
+L.pose = pose; L.kids.length = 0; for (let i = 0; i < ids.length; i++) L.kids.push(ids[i]);
+L.kmode = a.mode; L.krun = !!a.run; L.kc0 = o.c0; L.kc1 = o.c1; L.kc2 = o.c2; L.kdir = o.dir; L.kcg = canGen;
+return same;
+}
+function sameObjs(x, y) {
+if (x.length !== y.length) return false;
+for (let i = 0; i < x.length; i++) {
+const u = x[i], v = y[i];
+if (u === v) continue;
+if (!Array.isArray(u) || !Array.isArray(v) || !sameArr(u, v)) return false;
+}
+return true;
+}
+const stillStats = { posed: 0, sameRec: 0, rec: 0 };
+C.rideStillStats = function () { return Object.assign({}, stillStats); };
+/** false: every frame records and paints (for comparisons). */
+C.rideStill = true;
+function holdState(L, time, a) {
+L.time = time;
+if (a) { L.t = a.t; L.u = a.u; L.T = a.T; L.n = a.n; L.run = !!a.run; L.cycles = a.cycles; L.mode = a.mode; L.ids = a.ids; } else L.t = NaN;
+}
 function animOnce(spec, p, o, a) {
 const ctx = p.ctx, m = ctx.getTransform(), time = GM.render ? GM.render.time : 0;
 let L = RECS.get(o);
-if (L && L.ctx === ctx && L.rot === p.rot && sameMatrix(m, L.m)) {
+const fit = L && L.ctx === ctx && L.rot === p.rot && sameMatrix(m, L.m);
+if (fit) {
 const same = L.time === time && (a ? a.t === L.t && a.u === L.u && a.T === L.T && a.n === L.n && !!a.run === L.run && a.cycles === L.cycles && a.mode === L.mode && a.ids === L.ids : L.t !== L.t);
 const held = !same && time > L.time && time - L.time < HOLD_MS && GM.sprites.inFrame() &&
 (a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
-if (same || held) { replay(REC, L.ops, L.objs, p, L.span); return; }
+if (same || held) { draw(L, p, m); return; }
 }
+
+const keyed = C.rideStill && a && !TIMED.has(spec.art) && GM.sprites.inFrame();
+if (L && keyed) {
+if (keyOf(L, spec, o, a, m) && fit) { holdState(L, time, a); stillStats.posed++; draw(L, p, m); return; }
+} else if (L) L.pose = undefined;
 let ok = true;
-REC.begin(ctx, L);
+
+const B = L ? L.bufs[L.cur ^ 1] : null;
+REC.begin(ctx, B, p.rot);
 try { drawRide(spec, I.pen(REC, p.rot), o, ANIM, a); REC.end(); } catch (e) { ok = false; }
 if (!ok) { RECS.delete(o); drawRide(spec, p, o, ANIM, a); return; }
-if (!L) RECS.set(o, L = {});
-L.ctx = ctx; L.rot = p.rot; L.time = time; L.m = m; L.ops = REC.ops; L.objs = REC.objs; L.span = REC.span;
-if (a) { L.t = a.t; L.u = a.u; L.T = a.T; L.n = a.n; L.run = !!a.run; L.cycles = a.cycles; L.mode = a.mode; L.ids = a.ids; } else L.t = NaN;
-replay(REC, L.ops, L.objs, p, L.span);
+if (!L) {
+RECS.set(o, L = { ver: 0, cur: 0, bufs: [{}, {}], kids: [], pose: undefined });
+if (keyed) keyOf(L, spec, o, a, m);
+}
+const nb = L.bufs[L.cur ^ 1], ob = L.bufs[L.cur];
+nb.ops = REC.ops; nb.objs = REC.objs; nb.span = REC.span; nb.box = REC.box; nb.unb = REC.unb;
+
+const eq = C.rideStill && fit && ob.ops && sameArr(nb.ops, ob.ops) && sameObjs(nb.objs, ob.objs) && nb.unb === ob.unb;
+L.cur ^= 1;
+stillStats.rec++;
+if (eq) stillStats.sameRec++; else L.ver++;
+L.ctx = ctx; L.rot = p.rot; L.m = m; L.ops = nb.ops; L.objs = nb.objs; L.span = nb.span; L.box = nb.box; L.unb = nb.unb;
+holdState(L, time, a);
+draw(L, p, m);
 }
 function rideRecord(spec) {
 const r = {
@@ -35577,6 +36922,9 @@ anim(p, o, a) { if (C.rideReplay) animOnce(spec, p, o, a); else drawRide(spec, p
 classic: spec.art,
 };
 if (spec.front) r.front = function (p, o) { drawRide(spec, p, o, FRONT, null); };
+
+
+if (spec.up) r.finish = function (d) { d.h += spec.up; d.ay += spec.up; return d; };
 return r;
 }
 
@@ -35695,6 +37043,7 @@ C.rides = { RIDES, SHOPS, FLAT, STALLS, ctx: G, hut: hutSpec, gate: gateSpec };
 const G = globalThis.G, CL = G.classic;
 if (!CL || !G.skins) return;
 const X = G.gfx, I = G.iso, M = G.map, CC = G.C, DX = G.DX, DY = G.DY;
+const TX = (CL && CL.tex) || null;
 const TM = CC.TILE_M, ZM = CC.ZU_M, ZT = ZM / TM;
 const HANG_UP = 3 * ZM;                 // a hanging coaster's rail over the riders (m), as 46-track.ui.js
 const FLUME_W = [0.72, -0.12, 0.5], CHAN_W = [1.15, -0.12, 0.5];       // trough walls: lateral place, foot, rim (m), as 46-track.ui.js
@@ -35702,7 +37051,15 @@ const AFLOAT = 32;                      // sprite flag: a channel tile that lies
 const SF_L = 2, SF_R = 4, SF_A = 8, SF_B = 16;     // station flags (46-track.ui.js)
 
 
-const tally = (k) => { const c = G.rides.trackUi && G.rides.trackUi.count; if (c) c[k]++; };
+
+
+const TAL = { mute: false, rec: null };
+const tally = (k, n = 1) => {
+if (TAL.mute) return;
+const c = G.rides.trackUi && G.rides.trackUi.count;
+if (c) c[k] += n;
+if (TAL.rec) TAL.rec[k] = (TAL.rec[k] || 0) + n;
+};
 
 
 
@@ -35724,14 +37081,17 @@ T3[0] = (x - y) * 32; T3[1] = (x + y) * 16 - z * 8; T3[2] = x + y + z * ZT;
 return T3;
 }
 
-function gPoly(g, pts, col, n, bias, alpha) {
+
+function gPoly(g, pts, col, n, bias, alpha, m, sl) {
 const p = new Array(pts.length * 2);
 let d = 0;
 for (let k = 0; k < pts.length; k++) {
 const t = gp(pts[k][0], pts[k][1], pts[k][2]);
 p[2 * k] = t[0]; p[2 * k + 1] = t[1]; d += t[2];
 }
-g.push({ d: d / pts.length + (bias || 0), f: n ? X.shade(col, litF(n[0], n[1], n[2])) : col, p, a: alpha || 1 });
+const q = { d: d / pts.length + (bias || 0), f: n ? X.shade(col, litF(n[0], n[1], n[2])) : col, p, a: alpha || 1 };
+if (m) { q.m = m; q.sl = sl || 0; }
+g.push(q);
 }
 
 function gSeg(g, a, b, col, w, bias) {
@@ -35783,6 +37143,7 @@ c.closePath();
 if (q.a !== 1) c.globalAlpha = q.a;
 c.fillStyle = q.f; c.fill();
 if (!q.hl && q.a === 1) { c.strokeStyle = q.f; c.lineWidth = 0.55 / k; c.stroke(); }   // seal seams between faces
+if (q.m && TX) { const pt = TX.overlay(q.m, q.sl, k); if (pt) { c.fillStyle = pt; c.fill(); } }
 if (q.a !== 1) c.globalAlpha = 1;
 } else {
 c.strokeStyle = q.s; c.lineWidth = Math.max(min, q.w); c.stroke();
@@ -35854,10 +37215,11 @@ fn(lerpQ(a, b, span > 1e-9 ? (s - a.s) / span : 0), k);
 const nU = (s) => [s.ux, s.uy, s.uz], nR = (s) => [s.rx, s.ry, s.rz];
 const line = (S, a, h) => S.map((s) => off(s, a, h));
 
-function strip(g, S, a0, a1, h, col, bias, alpha, alt) {
+
+function strip(g, S, a0, a1, h, col, bias, alpha, alt, m) {
 for (let k = 0; k + 1 < S.length; k++) {
 const a = S[k], b = S[k + 1];
-gPoly(g, [off(a, a0, h), off(b, a0, h), off(b, a1, h), off(a, a1, h)], alt ? alt(a, b) : col, nU(a), bias, alpha);
+gPoly(g, [off(a, a0, h), off(b, a0, h), off(b, a1, h), off(a, a1, h)], alt ? alt(a, b) : col, nU(a), bias, alpha, m, 0);
 }
 }
 
@@ -35929,7 +37291,7 @@ gTube(g, line(S, 0.42, 0.03), '#80868e', 1.5, 0.002, '#dfe3e8');
 road(g, R, C) {
 const RW = 1.3;
 for (const S of R) {
-strip(g, S, -RW, RW, 0, '#4c4c54');
+strip(g, S, -RW, RW, 0, '#4c4c54', 0, 1, null, 'gravel');
 gTube(g, line(S, -1.16, 0.01), '#e6e6e6', 0.9, 0.001, '#ffffff');
 gTube(g, line(S, 1.16, 0.01), '#e6e6e6', 0.9, 0.001, '#ffffff');
 eachAt(S, 1.0, (q) => gPoly(g, [off(q, -0.06, 0.01, -0.26), off(q, 0.06, 0.01, -0.26), off(q, 0.06, 0.01, 0.26), off(q, -0.06, 0.01, 0.26)], '#f0f0e8', null, 0.002));
@@ -36141,18 +37503,21 @@ const deck = house ? DECK.house : DECK[S.deck] || DECK.stone;
 const capA = !!(fl & SF_A), capB = !!(fl & SF_B), capNear = ahead > 0 ? capB : capA;
 const Lp = (a, lat, up) => [a * fx + lat / TM * rx, a * fy + lat / TM * ry, up / ZM];
 const NUP = [0, 0, 1], NLAT = [rx, ry, 0], NA = [fx, fy, 0];
-const poly = (pts, colr, n, a) => gPoly(g, pts.map((p) => Lp(p[0], p[1], p[2])), colr, n, 0, a);
+
+const slA = TX ? TX.slopeOf(fx - fy, (fx + fy) / 2) : 0, slL = TX ? TX.slopeOf(rx - ry, (rx + ry) / 2) : 0;
+const poly = (pts, colr, n, a, m, sl) => gPoly(g, pts.map((p) => Lp(p[0], p[1], p[2])), colr, n, 0, a, m, sl);
+const deckM = house || S.deck === 'wood' ? 'plank' : 'paving';
 const seg = (a0, l0, u0, a1, l1, u1, colr, w) => gSeg(g, Lp(a0, l0, u0), Lp(a1, l1, u1), colr, w);
 const tube = (a0, l0, u0, a1, l1, u1, colr, w) => gTube(g, [Lp(a0, l0, u0), Lp(a1, l1, u1)], colr, w);
 const TOP = 0.55;
 function platform(s) {
 const in0 = s * 0.75, out = s * 1.98;
-if (s !== near) poly([[-0.5, in0, 0], [0.5, in0, 0], [0.5, in0, TOP], [-0.5, in0, TOP]], deck[1], NLAT);
-poly([[-0.5, in0, TOP], [0.5, in0, TOP], [0.5, out, TOP], [-0.5, out, TOP]], deck[0], NUP);
+if (s !== near) poly([[-0.5, in0, 0], [0.5, in0, 0], [0.5, in0, TOP], [-0.5, in0, TOP]], deck[1], NLAT, 1, 'brick', slA);
+poly([[-0.5, in0, TOP], [0.5, in0, TOP], [0.5, out, TOP], [-0.5, out, TOP]], deck[0], NUP, 1, deckM, slL);
 if (S.deck === 'wood' || house) for (let i = 1; i < 8; i++) seg(i / 8 - 0.5, in0, TOP, i / 8 - 0.5, out, TOP, X.shade(deck[0], 0.82), 0.7);
 if (!house) poly([[-0.5, s * 0.78, TOP + 0.01], [0.5, s * 0.78, TOP + 0.01], [0.5, s * 0.94, TOP + 0.01], [-0.5, s * 0.94, TOP + 0.01]], '#e8c828', null);
-if (s === near) poly([[-0.5, out, 0], [0.5, out, 0], [0.5, out, TOP], [-0.5, out, TOP]], deck[1], NLAT);
-if (capNear) poly([[ahead * 0.5, in0, 0], [ahead * 0.5, out, 0], [ahead * 0.5, out, TOP], [ahead * 0.5, in0, TOP]], deck[1], NA);
+if (s === near) poly([[-0.5, out, 0], [0.5, out, 0], [0.5, out, TOP], [-0.5, out, TOP]], deck[1], NLAT, 1, 'brick', slA);
+if (capNear) poly([[ahead * 0.5, in0, 0], [ahead * 0.5, out, 0], [ahead * 0.5, out, TOP], [ahead * 0.5, in0, TOP]], deck[1], NA, 1, 'brick', slL);
 }
 function fence(a0, l0, a1, l1, kc) {
 if (S.rail === 'glass') {
@@ -36179,7 +37544,7 @@ if (capB) tube(0.5, s * S.post, TOP, 0.5, s * S.post, top, postC, 2.4);
 
 function houseWall(s) {
 const wc = X.mix(K[2], '#2a1e30', 0.25), lat = s * 1.98, top = roofUp(pf, lat) - 0.05, glow = col[1];
-poly([[-0.5, lat, TOP], [0.5, lat, TOP], [0.5, lat, top], [-0.5, lat, top]], wc, NLAT);
+poly([[-0.5, lat, TOP], [0.5, lat, TOP], [0.5, lat, top], [-0.5, lat, top]], wc, NLAT, 1, 'plank', slA);
 poly([[-0.16, lat, 1.25], [0.16, lat, 1.25], [0.16, lat, 2.15], [-0.16, lat, 2.15]], glow, null);
 seg(0, lat, 1.25, 0, lat, 2.15, '#1a1420', 1); seg(-0.16, lat, 1.7, 0.16, lat, 1.7, '#1a1420', 1);
 }
@@ -36203,7 +37568,8 @@ const nb = S.glass ? 1 : 2;
 for (let b = 0; b < nb; b++) {
 const t0 = b / nb, t1 = (b + 1) / nb, q0 = [A[0] + dl * t0, A[1] + du * t0], q1 = [A[0] + dl * t1, A[1] + du * t1];
 const bc = S.glass ? roofC : ((j * nb + b) & 1) ? band : roofC;
-gPoly(g, [Lp(-0.5, q0[0], q0[1]), Lp(0.5, q0[0], q0[1]), Lp(0.5, q1[0], q1[1]), Lp(-0.5, q1[0], q1[1])].map((p) => p), bc, nrm, 0, alpha);
+gPoly(g, [Lp(-0.5, q0[0], q0[1]), Lp(0.5, q0[0], q0[1]), Lp(0.5, q1[0], q1[1]), Lp(-0.5, q1[0], q1[1])].map((p) => p), bc, nrm, 0, alpha,
+S.glass ? 'glass' : house ? 'shingle' : 'metal', slA);
 }
 }
 if (S.glass) for (let k = 0; k <= ns; k++) seg(-0.5, pf[k][0], pf[k][1], 0.5, pf[k][0], pf[k][1], K[1], k === 0 || k === ns ? 1.4 : 0.7);
@@ -36212,7 +37578,7 @@ if (S.roof === 'gable' || S.roof === 'wing') tube(-0.5, mid[0], mid[1], 0.5, mid
 
 const fas = X.shade(roofC, 0.8), FD = S.check ? S.check : 0.2;
 for (const end of [pf[0], pf[ns]]) {
-poly([[-0.5, end[0], end[1]], [0.5, end[0], end[1]], [0.5, end[0], end[1] - FD], [-0.5, end[0], end[1] - FD]], fas, NLAT);
+poly([[-0.5, end[0], end[1]], [0.5, end[0], end[1]], [0.5, end[0], end[1] - FD], [-0.5, end[0], end[1] - FD]], fas, NLAT, 1, 'plank', slA);
 if (S.check) for (let i = 0; i < 8; i++) poly([[i / 8 - 0.5, end[0], end[1] - FD], [i / 8 - 0.375, end[0], end[1] - FD], [i / 8 - 0.375, end[0], end[1]], [i / 8 - 0.5, end[0], end[1]]], i & 1 ? '#fbfaf5' : '#20222b', null);
 }
 if (house) for (const end of [pf[0], pf[ns]]) tube(-0.5, end[0], end[1] - 0.03, 0.5, end[0], end[1] - 0.03, col[1], 1.1);
@@ -36450,8 +37816,94 @@ if (!thin) beam(view, ctx, wx - ox * 0.6, wy - oy * 0.6, top - 0.05, wx + ox * 0
 
 
 
+
+
+
+
+
+
+
+const SUP = new Map();
+let supVer = 0, supUid = 0, tver = null;
+/** false: supports drawn directly every frame (for comparisons). */
+CL.supportSprites = true;
+G.events.on('mapChanged', (e) => {
+if (e && e.look) return;
+if (!tver || tver.length !== M.W * M.H || !e || (e.x1 - e.x0 + 5) * (e.y1 - e.y0 + 5) > 4096) { supVer++; return; }
+
+const x0 = Math.max(0, e.x0 - 2), y0 = Math.max(0, e.y0 - 2), x1 = Math.min(M.W - 1, e.x1 + 2), y1 = Math.min(M.H - 1, e.y1 + 2);
+for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) tver[y * M.W + x]++;
+});
+const supReset = () => { supVer++; SUP.clear(); tver = null; };
+G.events.on('mapReset', supReset);
+G.events.on('skinChanged', supReset);
+
+const BB = {
+x0: 0, x1: 0, y0: 0, y1: 0, lineWidth: 1, fillStyle: '', strokeStyle: '', lineCap: 'butt', lineJoin: 'miter', globalAlpha: 1,
+reset() { this.x0 = this.y0 = 1e9; this.x1 = this.y1 = -1e9; this.lineWidth = 1; },
+pt(x, y, m) { if (x - m < this.x0) this.x0 = x - m; if (x + m > this.x1) this.x1 = x + m; if (y - m < this.y0) this.y0 = y - m; if (y + m > this.y1) this.y1 = y + m; },
+fillRect(x, y, w, h) { this.pt(x, y, 1); this.pt(x + w, y + h, 1); },
+moveTo(x, y) { this.pt(x, y, this.lineWidth + 1); },
+lineTo(x, y) { this.pt(x, y, this.lineWidth + 1); },
+ellipse(x, y, rx, ry) { const r = Math.max(rx, ry) + this.lineWidth + 1; this.pt(x, y, r); },
+arc(x, y, r) { this.pt(x, y, r + this.lineWidth + 1); },
+rect(x, y, w, h) { this.pt(x, y, this.lineWidth + 1); this.pt(x + w, y + h, this.lineWidth + 1); },
+beginPath() {}, closePath() {}, fill() {}, stroke() {}, save() {}, restore() {}, setLineDash() {},
+};
+function supportsCached(view, ctx, type, def, n, x, y, elz, d, col) {
+if (!CL.supportSprites || ctx !== view.ctx || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+if (!tver || tver.length !== M.W * M.H) { tver = new Uint32Array(M.W * M.H); supVer++; }
+if (SUP.size > 30000) SUP.clear();
+const key = (((n & 255) * 1024 + x) * 1024 + y) * 4096 + (Math.round(elz * 4) & 4095), tv = tver[y * M.W + x];
+let e = SUP.get(key);
+if (!e || e.def !== def || e.x !== x || e.y !== y || e.z !== elz || e.n !== n || e.d !== d || e.c !== col[2] || e.type !== type || e.ver !== supVer || e.tv !== tv) {
+e = { def, x, y, z: elz, n, d, c: col[2], col, type, ver: supVer, tv, r: [null, null, null, null] };
+SUP.set(key, e);
+}
+const rot = view.rot;
+let r = e.r[rot];
+if (!r) {
+
+BB.reset();
+const rec = {};
+TAL.rec = rec;
+try { supports(view, BB, type, def, n, x, y, elz, d, col); } catch (err) { r = null; TAL.rec = null; supports(view, ctx, type, def, n, x, y, elz, d, col); return; } finally { TAL.rec = null; }
+r = e.r[rot] = { empty: BB.x0 > BB.x1, ax: 0, ay: 0, w: 0, h: 0, key: '', tal: rec, k: -1, spr: null, pv: null };
+if (!r.empty) {
+
+r.ax = Math.floor(BB.x0 / 16) * 16; r.ay = Math.floor(BB.y0 / 16) * 16;
+r.w = Math.ceil(BB.x1 - r.ax); r.h = Math.ceil(BB.y1 - r.ay);
+r.key = 'tsup:' + (++supUid) + ':' + rot;
+r.pv = Object.create(view); r.pv.rot = rot;
+}
+return r.empty ? undefined : blitSupports(view, ctx, e, r, false);
+}
+for (const k in r.tal) tally(k, r.tal[k]);
+if (!r.empty) blitSupports(view, ctx, e, r);
+}
+function blitSupports(view, ctx, e, r) {
+if (r.k !== view.k) {
+r.k = view.k;
+const ax = r.ax, ay = r.ay, pv = r.pv;
+r.spr = view.sprite(r.key, () => ({
+w: r.w, h: r.h, ax: 0, ay: 0,
+draw(c) {
+TAL.mute = true;
+c.translate(-ax, -ay);
+try { supports(pv, c, e.type, e.def, e.n, e.x, e.y, e.z, e.d, e.col); } finally { TAL.mute = false; }
+},
+}));
+}
+view.blit(ctx, r.spr, r.ax, r.ay);
+}
+
+
+
+
+
+
 const B = { tsx: 0, tsy: 0, rsx: 0, rsy: 0, usx: 0, usy: 0, lx: 0, ly: 0, st: 1, sr: 1, su: 1, ft: 1, fr: 1, fu: 1,
-tu: 0, tv: 0, tz: 0, uu: 0, uv: 0, uz: 0, ru: 0, rv: 0, rz: 0, vt: 0, vr: 0, vu: 0, color: '', trim: '', ol: false };
+tu: 0, tv: 0, tz: 0, uu: 0, uv: 0, uz: 0, ru: 0, rv: 0, rz: 0, vt: 0, vr: 0, vu: 0, color: '', trim: '', ol: false, view: null };
 function setBasis(rot, lx, ly, d) {
 const tx = d.tx, ty = d.ty, tz = d.tz, ux = d.ux, uy = d.uy, uz = d.uz;
 const rx = uy * tz - uz * ty, ry = uz * tx - ux * tz, rz = ux * ty - uy * tx;
@@ -36566,6 +38018,10 @@ const up = d.down && (G.util.hash(id | 0, 5, 3) & 3);
 
 const RH = G.classic.riderHead;
 if (kind !== 'k' && RH && B.ol && B.usy < -1) {
+const RS = G.classic.riderSprite, v = B.view;
+
+
+if (RS && v && ctx === v.ctx) { v.blit(ctx, RS(v, RG.riderLook(id), up, B.vt > 0 ? 1 : 0), x0 + c1 * B.usx, y0 + c1 * B.usy + 1.5); return; }
 const spr = RH(RG.riderLook(id), up, B.vt > 0 ? 1 : 0);
 ctx.save(); ctx.translate(x0 + c1 * B.usx, y0 + c1 * B.usy + 1.5); spr.draw(ctx); ctx.restore();
 return;
@@ -36651,6 +38107,7 @@ ctx.fillStyle = 'rgba(255,255,255,' + (0.6 * f * (1 - u)).toFixed(2) + ')'; ctx.
 }
 function carA(view, ctx, lx, ly, d) {
 setBasis(view.rot, lx, ly, d);
+B.view = view;
 const sh = d.shape;
 B.ol = !d.lod;
 ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
@@ -36715,7 +38172,7 @@ ctx.fillStyle = 'rgba(236,236,240,' + (0.62 * (1 - u)).toFixed(2) + ')'; ctx.fil
 const SKT = CL.skin;
 const fams = {};
 for (const f of FAMILIES) fams[f] = familyPainter;
-G.skins.register('classic', { track: { families: fams, supports: { column: supports } } });
+G.skins.register('classic', { track: { families: fams, supports: { column: supportsCached } } });
 
 function sync() {
 const flat = G.skins.get('flat');
@@ -37976,6 +39433,11 @@ UI.layer.toasts.appendChild(el);
 while (UI.layer.toasts.childNodes.length > 4) UI.layer.toasts.removeChild(UI.layer.toasts.firstChild);
 setTimeout(function () { el.classList.add('out'); }, (o.ms || 2600));
 setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, (o.ms || 2600) + 350);
+};
+/** Take down the toast shown with {slot} (a progress note whose action failed), if it is up. */
+UI.dropToast = function (slot) {
+var kids = UI.layer.toasts.childNodes;
+for (var k = kids.length - 1; k >= 0; k--) if (kids[k]._slot === slot) UI.layer.toasts.removeChild(kids[k]);
 };
 /** Show a failed action result (its reason) to the player; returns r for chaining. */
 UI.toastResult = function (r) {
@@ -40842,6 +42304,46 @@ onClick: function () { UI.confirm({ text: 'menu.confirmTitle', onYes: function (
 })));
 }
 
+
+
+function saveSoon(name, opts, onOk, top) {
+var r = G.save.toSlotSoon(name, opts, function (r) {
+if (r.ok) { if (onOk) onOk(); UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName(name) }, slot: 'save' }); return; }
+UI.dropToast('save');         // (the "Saving" note must not stay up beside the reason)
+if (top) UI.toast(r.err, { kind: 'error', params: r.params, top: true });
+else UI.toastResult(r);
+});
+if (r.pending) UI.toast('menu.saving', { params: { name: UI.slotName(name) }, slot: 'save', ms: 8000 });
+}
+
+/**
+   * Load a slot in two tasks: the slot is read and uncompressed now, and the
+   * park is put in place after the next frame (a big park took one frame of
+   * up to 270 ms on a slow machine in one go). done(r) gets load()'s result.
+   */
+
+
+
+var loading = false;
+UI.loadSoon = function (slot, done) {
+if (loading) return;
+var text = G.save.slotText(slot);
+if (text === null) { done(G.fail('save.err.missing')); return; }
+loading = true;
+var wasSuspended = G.save.suspended;
+G.save.suspended = true;
+UI.toast('menu.loading', { slot: 'load', ms: 4000 });
+requestAnimationFrame(function () { setTimeout(function () {
+loading = false;
+G.save.suspended = wasSuspended;
+var r = G.save.load(text);
+if (!r.ok) UI.dropToast('load');
+done(r);
+}, 0); });
+};
+/** True while UI.loadSoon has a park still to put in place. */
+UI.loadPending = function () { return loading; };
+
 function buildSaveTab(body, win) {
 var slots = [], sel = null;       // sel: slot name
 function reload() {
@@ -40854,8 +42356,7 @@ var off = G.events.on('saved', reload);
 win.onDestroy(function () { G.events.off('saved', off); });
 
 function save(name) {
-var r = G.save.toSlot(name, { thumb: UI.saveThumb() });
-if (r.ok) { sel = name; UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName(name) } }); } else UI.toastResult(r);
+saveSoon(name, { thumb: UI.saveThumb() }, function () { sel = name; });
 }
 function saveNow() {
 if (!inGame()) return;
@@ -40909,8 +42410,9 @@ label: 'menu.load', icon: 'load', primary: true, disabled: function () { return 
 onClick: function () {
 var s = selected();
 function load() {
-var r = G.save.fromSlot(s.slot);
-if (r.ok) { UI.toast('menu.loaded', { kind: 'good' }); if (UI.title.visible) UI.title.hide(); } else UI.loadFailed(r);
+UI.loadSoon(s.slot, function (r) {
+if (r.ok) { UI.toast('menu.loaded', { kind: 'good', slot: 'load' }); if (UI.title.visible) UI.title.hide(); } else UI.loadFailed(r);
+});
 }
 if (inGame()) UI.confirm({ text: 'menu.confirmLoad', params: { name: UI.slotName(s.slot) }, yes: 'menu.load', onYes: load }); else load();
 },
@@ -41032,6 +42534,12 @@ width: 170,
 options: G.fmt.MONEY_STYLES.map(function (s) { return { value: s, label: function () { return G.fmt.money(123456, { style: s }); } }; }),
 get: function () { return G.prefs.get('money'); }, set: function (v) { G.prefs.set('money', v); },
 }), 'menu.moneyStyleTip'),
+
+optRow('detail', 'menu.detail', W.dropdown({
+width: 170,
+options: [{ value: 'auto', label: 'menu.detail.auto' }, { value: 'full', label: 'menu.detail.full' }, { value: 'low', label: 'menu.detail.low' }],
+get: function () { return G.prefs.get('detail'); }, set: function (v) { G.prefs.set('detail', v); },
+}), 'menu.detailTip'),
 (function () {
 var el = W.toggle({
 label: 'menu.signals', tip: 'menu.signalsTip',
@@ -41334,8 +42842,7 @@ UI.toolbar.add({ id: 'news', group: 'info', order: 9, icon: 'bell', tip: 'news.t
 G.keys.register({ id: 'viewOptions', key: 'v', group: 'view', label: 'view.title', fn: function () { UI.openViewOptions(); } });
 G.keys.register({ id: 'news', key: 'j', group: 'manage', label: 'news.title', fn: function () { UI.toggleWindow(newsDef); } });
 G.keys.register({ id: 'quicksave', key: 'Ctrl+s', group: 'system', label: 'menu.quicksave', fn: function () {
-var r = G.save.toSlot('quick');
-if (r.ok) UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName('quick') } }); else UI.toast(r.err, { kind: 'error', params: r.params, top: true });
+saveSoon('quick', undefined, null, true);
 } });
 G.icons.register('keyboard', '<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9.5 14h5"/>');
 
@@ -41499,7 +43006,7 @@ en: {
 'menu.volatile': 'This browser is blocking storage: saved parks are gone when the page closes. Export to a file to keep a park.',
 'menu.save': 'Save', 'menu.load': 'Load', 'menu.delete': 'Delete', 'menu.overwrite': 'Save over it', 'menu.defaultSlot': 'My park',
 'menu.noSaves': 'No saved parks yet', 'menu.autosave': 'Autosave', 'menu.quickslot': 'Quick save',
-'menu.saved': 'Saved: {name}', 'menu.loaded': 'Park loaded',
+'menu.saved': 'Saved: {name}', 'menu.saving': 'Saving: {name}', 'menu.loading': 'Loading the park', 'menu.loaded': 'Park loaded',
 'menu.slotTip': '{name}: {park}, {date}\nSaved {at}',
 'menu.slotSum': '{cash} · {guests} {guests:guest|guests} · rating {rating}',
 'menu.confirmOverwrite': 'There is already a saved park called “{name}”. Save over it?',
@@ -41521,6 +43028,8 @@ en: {
 'menu.pauseOnBlur': 'Pause when the window is not in front', 'menu.pauseOnBlurTip': 'The game stops while you work in another window and goes on when you come back',
 'menu.clearScenery': 'Building clears small scenery', 'menu.clearSceneryTip': 'A path, a ride or a piece of track removes trees, shrubs and flower beds in its way, for what removing them costs. Off: they block the building',
 'menu.confirmDemolish': 'Ask before demolishing a ride', 'menu.confirmDemolishTip': 'Off: the Demolish button of a ride or shop acts at once',
+'menu.detail': 'Crowd detail', 'menu.detail.auto': 'Automatic', 'menu.detail.full': 'Full', 'menu.detail.low': 'Simple',
+'menu.detailTip': 'Simple figures draw faster. Automatic uses them only while the game runs slowly on this computer',
 'menu.dateStyle': 'Dates', 'menu.moneyStyle': 'Money', 'menu.moneyStyleTip': 'Only the way amounts are written: nothing is converted',
 'menu.signals': 'Colour-blind friendly markers', 'menu.signalsTip': 'Building previews show blue for "can be built" and orange with a cross for "cannot", instead of green and red',
 'menu.scrollSpeed': 'Scroll speed', 'menu.scrollSpeedTip': 'How fast the arrow keys, W A S D and the screen edges move the view',
@@ -41573,7 +43082,7 @@ zh: {
 'menu.volatile': '此浏览器禁止了本地存储：页面关闭后存档就会消失。想保留乐园，请导出为文件。',
 'menu.save': '保存', 'menu.load': '读取', 'menu.delete': '删除', 'menu.overwrite': '覆盖保存', 'menu.defaultSlot': '我的乐园',
 'menu.noSaves': '还没有存档', 'menu.autosave': '自动存档', 'menu.quickslot': '快速存档',
-'menu.saved': '已保存：{name}', 'menu.loaded': '乐园已读取',
+'menu.saved': '已保存：{name}', 'menu.saving': '正在保存：{name}', 'menu.loading': '正在读取乐园', 'menu.loaded': '乐园已读取',
 'menu.slotTip': '{name}：{park}，{date}\n保存于 {at}',
 'menu.slotSum': '{cash} · 游客 {guests} 人 · 评价 {rating}',
 'menu.confirmOverwrite': '已经有一个名为“{name}”的存档。要覆盖它吗？',
@@ -41595,6 +43104,8 @@ zh: {
 'menu.pauseOnBlur': '窗口不在前台时暂停', 'menu.pauseOnBlurTip': '切换到别的窗口时游戏暂停，回来后继续',
 'menu.clearScenery': '建造时自动清除小型景观', 'menu.clearSceneryTip': '步道、设施或轨道会按移除价格清除挡路的树木、灌木和花坛。关闭后，它们会阻挡建造',
 'menu.confirmDemolish': '拆除设施前先询问', 'menu.confirmDemolishTip': '关闭后，设施或商店的“拆除”按钮会立即生效',
+'menu.detail': '人群细节', 'menu.detail.auto': '自动', 'menu.detail.full': '完整', 'menu.detail.low': '简单',
+'menu.detailTip': '简单的人物画得更快。自动模式只在游戏在这台电脑上运行缓慢时使用它们',
 'menu.dateStyle': '日期格式', 'menu.moneyStyle': '金额格式', 'menu.moneyStyleTip': '只改变金额的写法，不做任何换算',
 'menu.signals': '色觉友好的建造标记', 'menu.signalsTip': '建造预览用蓝色表示“可以建造”，用橙色加叉号表示“不能建造”，代替绿色和红色',
 'menu.scrollSpeed': '滚动速度', 'menu.scrollSpeedTip': '方向键、W A S D 和屏幕边缘移动视角的快慢',
@@ -44679,9 +46190,9 @@ var px = (u - v) * 32, py = (u + v) * 16 - z * 8;
 if (px < view.vx0 || px > view.vx1 || py < view.vy0 || py > view.vy1) return false;
 
 if (x >= 0 && y >= 0 && x < G.map.W && y < G.map.H && z + 3.25 <= G.map.base[(y | 0) * G.map.W + (x | 0)] && !R.opt.underground) return false;
-var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3;
+var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
 if (k < 0.4) { view.addSprite(tinySprite(view, ch, look), x, y, z, kind, id); return true; }
-if (k < 0.75) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
+if (low) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
 else {
 if (pose === PO.WALK && frame === 3) frame = 1;
 var lg = stride !== undefined && pose !== PO.WALK && holds(pose) ? legsOf(PO.WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
@@ -44695,7 +46206,7 @@ view.addSpriteSorted(hs, x + (rot === 0 || rot === 1 ? d : -d), y + (rot === 1 |
 }
 }
 if ((look >> 16) & 7) {
-var it = PG.itemSprite(view, look, pose, dir, frame);
+var it = PG.itemSprite(view, look, pose, dir, frame, low);
 if (it) view.addSprite(it, x, y, z, kind, id);
 }
 return true;
@@ -44724,11 +46235,11 @@ var item = (look >> 16) & 7, v = vd & 3, up = raisedItem(item, pose, frame);
 if (item && !(up && !(v === 1 || v === 2))) itemFigure(ctx, item, ITEMC[(look >> 19) & 7], v, (look >> 25) & 1, up);
 },
 /** Overlay sprite of the item the look holds (null: none, or not shown in this pose / at this zoom). */
-itemSprite: function (view, look, pose, dir, frame) {
+itemSprite: function (view, look, pose, dir, frame, low) {
 var item = (look >> 16) & 7;
 if (!item || !holds(pose)) return null;
 var k = view.k;
-if (k < 0.4 || (k < 0.75 && item > 2)) return null;
+if (k < 0.4 || ((k < 0.75 || low) && item > 2)) return null;
 var vd = (dir - view.rot) & 3, up = raisedItem(item, pose, frame) ? 1 : 0;
 if (up && !(vd === 1 || vd === 2)) return null;           // at his mouth, hidden by his head
 var col = (look >> 19) & 7, child = (look >> 25) & 1, key = ((((item * 8 + col) * 2 + child) * 4) + vd) * 2 + up, ch = cacheFor(k), s = ch.item.get(key);
@@ -44824,7 +46335,7 @@ return res;
 R.registerEntityProvider('walk.demo', function (view) {
 var st = G.state && G.state.walk, d = st && st.demo;
 if (!d || !d.length) return;
-var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = G.skins.resolve('peep', 'add');
+var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
 for (var i = 0; i < d.length; i++) {
 var w = d[i], pose, frame;
 if (w.pose !== undefined) { pose = w.pose; frame = PG.frame(pose, t + w.id * 3, pose === PO.WALK ? 4 : 9); }
@@ -47876,7 +49387,12 @@ if (PG && PG.draw) {
 var look = riderLook(id), vd = dir === undefined ? 1 + ((id | 0) & 1) : (dir - p.rot) & 3;
 kind = kind === GF.WALK ? GF.WALK + (frame & 1) : kind || GF.SIT;
 var seat = kind <= GF.BUST ? ((look >> 25) & 1 ? 4 : 5) : 0;       // the kit draws from the feet up; a seated figure's hips are 5 px above them
-if (curView) { curView.blit(c, riderSprite(curView, look, vd, kind), sx, sy + seat); return; }
+if (curView) {
+var rs = riderSprite(curView, look, vd, kind);
+curView.blit(c, rs, sx, sy + seat);
+if (!rs.img) GF.missed++;                         // (drawn by a stand-in or not at all this time)
+return;
+}
 c.save();
 c.translate(sx, sy + seat);
 if (kind === GF.BUST) { c.beginPath(); c.rect(-10, -22, 20, 18 - ((look >> 25) & 1)); c.clip(); }
@@ -48080,6 +49596,16 @@ GF.animState = animState;
    * anim may leave out what lies wholly outside it.
    */
 GF.strip = function () { return curView ? { a: clipA, b: clipB } : null; };
+/** Riders whose sprite had no pixels yet when they were drawn (a counter: a picture that holds them is painted again). */
+GF.missed = 0;
+/** The view whose column strip is being drawn (null outside a strip). */
+GF.stripView = function () { return curView; };
+/** fn() with the strip's column range lifted: riders anywhere in the footprint are drawn. */
+GF.unclipped = function (fn) {
+var a = clipA, b = clipB;
+clipA = -1e9; clipB = 1e9;
+try { fn(); } finally { clipA = a; clipB = b; }
+};
 function isFront(el, rot) {
 var fx = rot === 0 || rot === 3, fy = rot === 0 || rot === 1;
 return (el.ox || 0) === (fx ? (el.fw || 1) - 1 : 0) && (el.oy || 0) === (fy ? (el.fh || 1) - 1 : 0);
@@ -48105,6 +49631,10 @@ ctx.fill();
 }
 }
 GF.foundation = foundation;
+
+
+
+
 
 
 
@@ -48153,7 +49683,10 @@ ctx.clip();
 ctx.translate(c.x, c.y);
 
 curView = view; clipA = st.a - c.x - 12; clipB = st.b - c.x + 12;
-try { g.anim(I.pen(ctx, view.rot), o, animState(ride), view.k < 0.75); } finally { ctx.restore(); curView = null; clipA = -1e9; clipB = 1e9; }
+
+var pen = I.pen(ctx, view.rot);
+pen.cull = true; pen.xa = clipA; pen.xb = clipB;
+try { g.anim(pen, o, animState(ride), view.k < 0.75); } finally { ctx.restore(); curView = null; clipA = -1e9; clipB = 1e9; }
 }
 if (g.front || g.fence !== false) view.drawFootprint(ctx, staticSprite(view, g, o, true), el, x, y);
 if (ride && ride.broken && isFront(el, view.rot) && RN.time % 1000 < 650) {
@@ -54297,7 +55830,7 @@ var GU = G.guests, PG = G.peepGfx, L = G.peepLook, ST = GU.ST, PO = L.POSE;
 R.registerEntityProvider('guests', function (view) {
 var st = G.state && G.state.guests, list = st && st.list;
 if (!list || !list.length) return;
-var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, now = G.state.clock.tick, add = G.skins.resolve('peep', 'add');
+var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, now = G.state.clock.tick, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
 var EAT = PO.EAT, ok = EAT !== undefined, hand = L.ITEM;
 for (var i = 0; i < list.length; i++) {
 var g = list[i], s = g.s, pose, item = (g.look >> 16) & 7;
@@ -54754,7 +56287,7 @@ security: ['deterred'], entertainer: ['shows', 'cheered'],
 R.registerEntityProvider('staff', function (view) {
 var st = G.state && G.state.staff, list = st && st.list;
 if (!list || !list.length) return;
-var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = G.skins.resolve('peep', 'add');
+var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
 for (var i = 0; i < list.length; i++) {
 var m = list[i];
 if (m.s === ST.HELD) continue;
@@ -56040,9 +57573,8 @@ var slots = G.save.slots(), box = h('div.scn-slots');
 slots.forEach(function (s) {
 box.appendChild(h('button.scn-slot', {
 on: { click: function () {
-var r = G.save.fromSlot(s.slot);
-if (!r.ok) { UI.loadFailed(r); return; }
-leaveTitle();
+var go = function (r) { if (!r.ok) { UI.loadFailed(r); return; } leaveTitle(); };
+if (UI.loadSoon) UI.loadSoon(s.slot, go); else go(G.save.fromSlot(s.slot));
 } },
 },
 UI.slotThumb ? UI.slotThumb(s, 80, 50) : G.icons.el(s.slot === 'auto' ? 'calendar' : s.slot === 'quick' ? 'fast' : 'save', 16),
@@ -58736,16 +60268,53 @@ keys: function () { var out = []; try { for (var i = 0; i < ls.length; i++) out.
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
 var last = 0, failing = {};
+var FL = G.frameLoop = {
+dtMax: 250, simMs: 12, simMaxMs: 40, gapMs: 150, drawShare: 4,
+/** The sim let ticks go in the last frame. */
+behind: false,
+/** Frames that left the picture as it was (sim first), since the start. */
+skipped: 0,
+lastDraw: 0,
+/** Input (a key, a click, the wheel) since the last picture: the next frame draws. */
+poke: false,
+/** This frame's sim budget and whether it draws: {budget, draw}. */
+plan: function (t, speed) {
+var gap = Math.min(FL.gapMs, G.render.perf.frameMs * FL.drawShare);
+var draw = !(speed >= 4 && FL.behind && !FL.poke && t - FL.lastDraw < gap && !G.ui.title.visible);
+return { budget: FL.behind && (speed < 4 || !draw) ? FL.simMaxMs : FL.simMs, draw: draw };
+},
+};
 function frame(t) {
 requestAnimationFrame(frame);
 if (document.hidden) { last = t; return; }
-var dt = Math.max(0, Math.min(100, t - last));
+var gap = t - last, dt = Math.max(0, Math.min(FL.dtMax, gap));
 last = t;
-step('sim', function () { G.sim.advance(dt, 12); });
+var speed = G.sim.speed, pl = FL.plan(t, speed);
+step('sim', function () {
+G.sim.advance(dt, pl.budget, Math.ceil(FL.dtMax * G.C.TICKS_PER_SEC * Math.max(1, speed) / 1000) + 1);
+FL.behind = G.sim.ticksDropped > 0;
+});
 step('save', function () { G.save.pump(3); });      // a slice of a pending autosave
 step('input', function () { G.input.update(dt); });
 step('ui', function () { if (G.ui.titleFrame) G.ui.titleFrame(dt); G.ui.frame(t, dt); });
+step('detail', function () { G.render.lowDetail.update(t, gap, pl.draw); });
+if (!pl.draw) { FL.skipped++; return; }
+FL.lastDraw = t;
+FL.poke = false;
 
 if (failing.render && t < failing.render) return;
 try { G.render.frame(); failing.render = 0; } catch (e) { failing.render = t + 1000; G.reportError(e, 'boot:render'); }
@@ -58812,6 +60381,8 @@ if (st.get('skyrail.edgeScroll') === '1') G.render.opt.edgeScroll = true;
 if (st.get('skyrail.padPan') === '0') G.input.padPan = false;
 document.addEventListener('visibilitychange', onVisibility);
 window.addEventListener('blur', onBlur);
+
+['keydown', 'pointerdown', 'wheel'].forEach(function (n) { window.addEventListener(n, function () { FL.poke = true; }, { capture: true, passive: true }); });
 window.addEventListener('focus', onFocus);
 
 G.events.on('gameLoaded', function () { blurSpeed = 0; });

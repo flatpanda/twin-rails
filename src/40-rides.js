@@ -1528,7 +1528,8 @@
   }
 
   var queuesStale = false;         // derived: the map changed since the queues were last checked
-  G.events.on('mapChanged', function () { mapVer++; queuesStale = true; });
+  // (litter and the like, e.look, leave the queue geometry as it was; the queues are checked all the same)
+  G.events.on('mapChanged', function (e) { if (!e || !e.look) mapVer++; queuesStale = true; });
   G.news.registerFocus('ride', function (f) {
     var ride = byId[f.id];
     return ride ? R.centre(ride) : null;

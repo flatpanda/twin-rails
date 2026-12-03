@@ -134,6 +134,46 @@
     })));
   }
 
+  // A save the player asked for: compressed over the next frames (G.save.toSlotSoon), with a
+  // "Saving" note until the slot is written and the usual one after it.
+  function saveSoon(name, opts, onOk, top) {
+    var r = G.save.toSlotSoon(name, opts, function (r) {
+      if (r.ok) { if (onOk) onOk(); UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName(name) }, slot: 'save' }); return; }
+      UI.dropToast('save');         // (the "Saving" note must not stay up beside the reason)
+      if (top) UI.toast(r.err, { kind: 'error', params: r.params, top: true });
+      else UI.toastResult(r);
+    });
+    if (r.pending) UI.toast('menu.saving', { params: { name: UI.slotName(name) }, slot: 'save', ms: 8000 });
+  }
+
+  /**
+   * Load a slot in two tasks: the slot is read and uncompressed now, and the
+   * park is put in place after the next frame (a big park took one frame of
+   * up to 270 ms on a slow machine in one go). done(r) gets load()'s result.
+   */
+  // While a load is pending the park being left can no longer be saved (G.save.suspended): an
+  // autosave of it started in the frame between the two halves would be written to its slot after
+  // the new park is in place. A second load asked for meanwhile (a double click) is ignored.
+  var loading = false;
+  UI.loadSoon = function (slot, done) {
+    if (loading) return;
+    var text = G.save.slotText(slot);
+    if (text === null) { done(G.fail('save.err.missing')); return; }
+    loading = true;
+    var wasSuspended = G.save.suspended;
+    G.save.suspended = true;
+    UI.toast('menu.loading', { slot: 'load', ms: 4000 });
+    requestAnimationFrame(function () { setTimeout(function () {
+      loading = false;
+      G.save.suspended = wasSuspended;
+      var r = G.save.load(text);
+      if (!r.ok) UI.dropToast('load');
+      done(r);
+    }, 0); });
+  };
+  /** True while UI.loadSoon has a park still to put in place. */
+  UI.loadPending = function () { return loading; };
+
   function buildSaveTab(body, win) {
     var slots = [], sel = null;       // sel: slot name
     function reload() {
@@ -146,8 +186,7 @@
     win.onDestroy(function () { G.events.off('saved', off); });
 
     function save(name) {
-      var r = G.save.toSlot(name, { thumb: UI.saveThumb() });
-      if (r.ok) { sel = name; UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName(name) } }); } else UI.toastResult(r);
+      saveSoon(name, { thumb: UI.saveThumb() }, function () { sel = name; });
     }
     function saveNow() {
       if (!inGame()) return;
@@ -201,8 +240,9 @@
           onClick: function () {
             var s = selected();
             function load() {
-              var r = G.save.fromSlot(s.slot);
-              if (r.ok) { UI.toast('menu.loaded', { kind: 'good' }); if (UI.title.visible) UI.title.hide(); } else UI.loadFailed(r);
+              UI.loadSoon(s.slot, function (r) {
+                if (r.ok) { UI.toast('menu.loaded', { kind: 'good', slot: 'load' }); if (UI.title.visible) UI.title.hide(); } else UI.loadFailed(r);
+              });
             }
             if (inGame()) UI.confirm({ text: 'menu.confirmLoad', params: { name: UI.slotName(s.slot) }, yes: 'menu.load', onYes: load }); else load();
           },
@@ -324,6 +364,12 @@
         options: G.fmt.MONEY_STYLES.map(function (s) { return { value: s, label: function () { return G.fmt.money(123456, { style: s }); } }; }),
         get: function () { return G.prefs.get('money'); }, set: function (v) { G.prefs.set('money', v); },
       }), 'menu.moneyStyleTip'),
+      // the crowd's detail (G.render.lowDetail): automatic lowers it only while frames are slow
+      optRow('detail', 'menu.detail', W.dropdown({
+        width: 170,
+        options: [{ value: 'auto', label: 'menu.detail.auto' }, { value: 'full', label: 'menu.detail.full' }, { value: 'low', label: 'menu.detail.low' }],
+        get: function () { return G.prefs.get('detail'); }, set: function (v) { G.prefs.set('detail', v); },
+      }), 'menu.detailTip'),
       (function () {
         var el = W.toggle({
           label: 'menu.signals', tip: 'menu.signalsTip',
@@ -626,8 +672,7 @@
   G.keys.register({ id: 'viewOptions', key: 'v', group: 'view', label: 'view.title', fn: function () { UI.openViewOptions(); } });
   G.keys.register({ id: 'news', key: 'j', group: 'manage', label: 'news.title', fn: function () { UI.toggleWindow(newsDef); } });
   G.keys.register({ id: 'quicksave', key: 'Ctrl+s', group: 'system', label: 'menu.quicksave', fn: function () {
-    var r = G.save.toSlot('quick');
-    if (r.ok) UI.toast('menu.saved', { kind: 'good', params: { name: UI.slotName('quick') } }); else UI.toast(r.err, { kind: 'error', params: r.params, top: true });
+    saveSoon('quick', undefined, null, true);
   } });
   G.icons.register('keyboard', '<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9.5 14h5"/>');
 
@@ -791,7 +836,7 @@
       'menu.volatile': 'This browser is blocking storage: saved parks are gone when the page closes. Export to a file to keep a park.',
       'menu.save': 'Save', 'menu.load': 'Load', 'menu.delete': 'Delete', 'menu.overwrite': 'Save over it', 'menu.defaultSlot': 'My park',
       'menu.noSaves': 'No saved parks yet', 'menu.autosave': 'Autosave', 'menu.quickslot': 'Quick save',
-      'menu.saved': 'Saved: {name}', 'menu.loaded': 'Park loaded',
+      'menu.saved': 'Saved: {name}', 'menu.saving': 'Saving: {name}', 'menu.loading': 'Loading the park', 'menu.loaded': 'Park loaded',
       'menu.slotTip': '{name}: {park}, {date}\nSaved {at}',
       'menu.slotSum': '{cash} · {guests} {guests:guest|guests} · rating {rating}',
       'menu.confirmOverwrite': 'There is already a saved park called “{name}”. Save over it?',
@@ -813,6 +858,8 @@
       'menu.pauseOnBlur': 'Pause when the window is not in front', 'menu.pauseOnBlurTip': 'The game stops while you work in another window and goes on when you come back',
       'menu.clearScenery': 'Building clears small scenery', 'menu.clearSceneryTip': 'A path, a ride or a piece of track removes trees, shrubs and flower beds in its way, for what removing them costs. Off: they block the building',
       'menu.confirmDemolish': 'Ask before demolishing a ride', 'menu.confirmDemolishTip': 'Off: the Demolish button of a ride or shop acts at once',
+      'menu.detail': 'Crowd detail', 'menu.detail.auto': 'Automatic', 'menu.detail.full': 'Full', 'menu.detail.low': 'Simple',
+      'menu.detailTip': 'Simple figures draw faster. Automatic uses them only while the game runs slowly on this computer',
       'menu.dateStyle': 'Dates', 'menu.moneyStyle': 'Money', 'menu.moneyStyleTip': 'Only the way amounts are written: nothing is converted',
       'menu.signals': 'Colour-blind friendly markers', 'menu.signalsTip': 'Building previews show blue for "can be built" and orange with a cross for "cannot", instead of green and red',
       'menu.scrollSpeed': 'Scroll speed', 'menu.scrollSpeedTip': 'How fast the arrow keys, W A S D and the screen edges move the view',
@@ -865,7 +912,7 @@
       'menu.volatile': '此浏览器禁止了本地存储：页面关闭后存档就会消失。想保留乐园，请导出为文件。',
       'menu.save': '保存', 'menu.load': '读取', 'menu.delete': '删除', 'menu.overwrite': '覆盖保存', 'menu.defaultSlot': '我的乐园',
       'menu.noSaves': '还没有存档', 'menu.autosave': '自动存档', 'menu.quickslot': '快速存档',
-      'menu.saved': '已保存：{name}', 'menu.loaded': '乐园已读取',
+      'menu.saved': '已保存：{name}', 'menu.saving': '正在保存：{name}', 'menu.loading': '正在读取乐园', 'menu.loaded': '乐园已读取',
       'menu.slotTip': '{name}：{park}，{date}\n保存于 {at}',
       'menu.slotSum': '{cash} · 游客 {guests} 人 · 评价 {rating}',
       'menu.confirmOverwrite': '已经有一个名为“{name}”的存档。要覆盖它吗？',
@@ -887,6 +934,8 @@
       'menu.pauseOnBlur': '窗口不在前台时暂停', 'menu.pauseOnBlurTip': '切换到别的窗口时游戏暂停，回来后继续',
       'menu.clearScenery': '建造时自动清除小型景观', 'menu.clearSceneryTip': '步道、设施或轨道会按移除价格清除挡路的树木、灌木和花坛。关闭后，它们会阻挡建造',
       'menu.confirmDemolish': '拆除设施前先询问', 'menu.confirmDemolishTip': '关闭后，设施或商店的“拆除”按钮会立即生效',
+      'menu.detail': '人群细节', 'menu.detail.auto': '自动', 'menu.detail.full': '完整', 'menu.detail.low': '简单',
+      'menu.detailTip': '简单的人物画得更快。自动模式只在游戏在这台电脑上运行缓慢时使用它们',
       'menu.dateStyle': '日期格式', 'menu.moneyStyle': '金额格式', 'menu.moneyStyleTip': '只改变金额的写法，不做任何换算',
       'menu.signals': '色觉友好的建造标记', 'menu.signalsTip': '建造预览用蓝色表示“可以建造”，用橙色加叉号表示“不能建造”，代替绿色和红色',
       'menu.scrollSpeed': '滚动速度', 'menu.scrollSpeedTip': '方向键、W A S D 和屏幕边缘移动视角的快慢',

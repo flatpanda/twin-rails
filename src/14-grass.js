@@ -24,7 +24,11 @@
 // nothing grows and untidy() is 0. G.grass.mow works either way.
 //
 // Event 'grassChanged' {x0, y0, x1, y1} (inclusive tile rect) whenever a
-// tile's length class (G.grass.cls: 0 short, 1 medium, 2 long) changes.
+// tile's length class (G.grass.cls: 0 short, 1 medium, 2 long) changes: one
+// event per tile while a tick changes up to MARKS tiles, else one for the
+// rectangle round them all. (The tiles of one growth sweep lie all over the
+// map: their rectangle was the whole map, and the renderer repainted every
+// terrain cell for it, every tick in which a lawn changed its class.)
 (function () {
   'use strict';
   var G = globalThis.G, M = G.map;
@@ -34,21 +38,24 @@
   var MOW_AT = 100;                  // a handyman with the duty mows a lawn from this length on (A: MOW_AT)
   var NEAR = 2;                      // untidy(): long grass within this many tiles of a path
   var untidyN = 0;
-  var dirty = null;
+  var dirty = null, marks = [], MARKS = 32;
 
   function on() { return G.fusion.on('grass'); }
   function arr() { return G.state.grass.len; }
   function cls(v) { return v < SHORT ? 0 : v < LONG ? 1 : 2; }
   function mark(x, y) {
+    if (marks.length <= MARKS * 2) marks.push(x, y);
     if (!dirty) { dirty = { x0: x, y0: y, x1: x, y1: y }; return; }
     if (x < dirty.x0) dirty.x0 = x; if (x > dirty.x1) dirty.x1 = x;
     if (y < dirty.y0) dirty.y0 = y; if (y > dirty.y1) dirty.y1 = y;
   }
   function flush() {
     if (!dirty) return;
-    var d = dirty;
+    var d = dirty, m = marks;
     dirty = null;
-    G.events.emit('grassChanged', d);
+    marks = [];
+    if (m.length > MARKS * 2) { G.events.emit('grassChanged', d); return; }
+    for (var k = 0; k < m.length; k += 2) G.events.emit('grassChanged', { x0: m[k], y0: m[k + 1], x1: m[k], y1: m[k + 1] });
   }
   /** Does something stand on the ground of tile index i? */
   function covered(i) {

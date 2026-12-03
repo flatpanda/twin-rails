@@ -126,8 +126,10 @@
       const I = isoAt(b, x, y, 0), [bx, by] = I.P(0, 0, 0), K = ramp('#4a4f5c');
       b.rect(bx - 18, by - (broken ? 30 : 48), 4, broken ? 30 : 48, (px) => K[px === bx - 18 ? 5 : 3]);
       b.rect(bx + 14, by - 48, 4, 48, (px) => K[px === bx + 14 ? 5 : 3]);
-      if (broken) { b.tline(bx - 18, by - 10, bx + 22, by - 28, 22, pkc('#2a2d3a')); return; }
-      b.rect(bx - 24, by - 58, 48, 30, pkc('#2a2d3a'));
+      // the panel: a dot-matrix grid of dark cells (lit L-px on a darker ground); smashed, dented and scuffed
+      const P = ramp('#2a2d3a');
+      if (broken) { b.tline(bx - 18, by - 10, bx + 22, by - 28, 22, (px, py) => { const h = hn(px >> 1, py >> 1, 3); return P[h < 0.2 ? 3 : h > 0.88 ? 7 : h > 0.7 ? 6 : 5]; }); return; }
+      b.rect(bx - 24, by - 58, 48, 30, (px, py) => P[((px - bx) >> 1) & 1 && ((py - by) >> 1) & 1 ? 6 : 4]);
       b.rect(bx - 24, by - 58, 48, 2, pkc('#f0c83a')); b.rect(bx - 24, by - 30, 48, 2, pkc('#f0c83a'));
       b.rect(bx - 24, by - 58, 2, 30, pkc('#f0c83a')); b.rect(bx + 22, by - 58, 2, 30, pkc('#f0c83a'));
       b.rect(bx - 26, by - 64, 52, 6, (px, py) => ramp('#d8402a')[py === by - 64 ? 6 : 4]);

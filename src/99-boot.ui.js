@@ -37,21 +37,58 @@
   }
 
   // Frame loop. The sim advances by real elapsed time, so it runs at the
-  // same pace at any refresh rate; a long gap (a slow frame, a tab that was
-  // in the background, a laptop that slept) counts as 100 ms at most, and
-  // the sim then spends at most 12 ms per frame catching up.
+  // same pace at any refresh rate. A long gap (a slow frame, a tab that was
+  // in the background, a laptop that slept) counts as dtMax (250 ms) at
+  // most: a slow machine whose frames take 100 to 250 ms still keeps game
+  // time at 1x. The sim spends simMs (12 ms) a frame; a frame after one that
+  // had to let ticks go gives it simMaxMs (40 ms), so that at 1x and 2x the
+  // sim keeps real time on a machine that can afford it at all.
+  // At 4x and 8x the sim comes first: while it is behind, a picture is drawn
+  // once the renderer's own cost times drawShare (4) has passed since the
+  // last one (at most gapMs, 150 ms, apart), and the frames between run the
+  // sim (simMaxMs), the input and the UI and leave the picture as it is: the
+  // picture takes about a quarter of the time and the sim the rest. A machine
+  // that draws in 8 ms still shows 30 pictures a second; one that needs 40 ms
+  // shows one every 150 ms. A key, a click or the wheel (FL.poke) draws the
+  // next frame at once, so the answer to it shows without waiting for the
+  // gap. The game then runs as fast as the machine allows and still answers
+  // input within a frame.
   // While the page is hidden nothing runs: browsers stop animation frames
   // there, and the game stands still instead of simulating unseen.
   var last = 0, failing = {};
+  var FL = G.frameLoop = {
+    dtMax: 250, simMs: 12, simMaxMs: 40, gapMs: 150, drawShare: 4,
+    /** The sim let ticks go in the last frame. */
+    behind: false,
+    /** Frames that left the picture as it was (sim first), since the start. */
+    skipped: 0,
+    lastDraw: 0,
+    /** Input (a key, a click, the wheel) since the last picture: the next frame draws. */
+    poke: false,
+    /** This frame's sim budget and whether it draws: {budget, draw}. */
+    plan: function (t, speed) {
+      var gap = Math.min(FL.gapMs, G.render.perf.frameMs * FL.drawShare);
+      var draw = !(speed >= 4 && FL.behind && !FL.poke && t - FL.lastDraw < gap && !G.ui.title.visible);
+      return { budget: FL.behind && (speed < 4 || !draw) ? FL.simMaxMs : FL.simMs, draw: draw };
+    },
+  };
   function frame(t) {
     requestAnimationFrame(frame);
     if (document.hidden) { last = t; return; }
-    var dt = Math.max(0, Math.min(100, t - last));
+    var gap = t - last, dt = Math.max(0, Math.min(FL.dtMax, gap));
     last = t;
-    step('sim', function () { G.sim.advance(dt, 12); });
+    var speed = G.sim.speed, pl = FL.plan(t, speed);
+    step('sim', function () {
+      G.sim.advance(dt, pl.budget, Math.ceil(FL.dtMax * G.C.TICKS_PER_SEC * Math.max(1, speed) / 1000) + 1);
+      FL.behind = G.sim.ticksDropped > 0;
+    });
     step('save', function () { G.save.pump(3); });      // a slice of a pending autosave
     step('input', function () { G.input.update(dt); });
     step('ui', function () { if (G.ui.titleFrame) G.ui.titleFrame(dt); G.ui.frame(t, dt); });
+    step('detail', function () { G.render.lowDetail.update(t, gap, pl.draw); });
+    if (!pl.draw) { FL.skipped++; return; }
+    FL.lastDraw = t;
+    FL.poke = false;
     // A renderer that throws must not report (and log) the same error 60 times a second.
     if (failing.render && t < failing.render) return;
     try { G.render.frame(); failing.render = 0; } catch (e) { failing.render = t + 1000; G.reportError(e, 'boot:render'); }
@@ -118,6 +155,8 @@
       if (st.get('skyrail.padPan') === '0') G.input.padPan = false;
       document.addEventListener('visibilitychange', onVisibility);
       window.addEventListener('blur', onBlur);
+      // (the frame loop draws the frame after input at once: G.frameLoop.poke)
+      ['keydown', 'pointerdown', 'wheel'].forEach(function (n) { window.addEventListener(n, function () { FL.poke = true; }, { capture: true, passive: true }); });
       window.addEventListener('focus', onFocus);
       // A game replaced while the window was away has nothing to resume.
       G.events.on('gameLoaded', function () { blurSpeed = 0; });

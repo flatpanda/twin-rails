@@ -257,6 +257,42 @@ export default async function (G, t) {
     while (!atMonthStart()) G.sim.tick();
     t.eq(G.save.slots()[0].tick, G.state.clock.tick, 'slots() flushes the pending autosave');
     G.events.off('saved', onSaved);
+    // A save the player asked for (toSlotSoon): the snapshot now, the slot after the slices,
+    // done() with toSlot's result; without background it is toSlot.
+    {
+      G.save.autosave = false;
+      const hashNow = G.debug.hash(), tickNow = G.state.clock.tick;
+      let got = null, n = 0;
+      const r = G.save.toSlotSoon('soon', { thumb: null }, (res) => { got = res; n++; });
+      t.ok(r.ok && r.pending, 'toSlotSoon in the background is pending');
+      t.eq(G.save.pending(), 'soon');
+      G.sim.step(30);
+      t.eq(got, null, 'nothing written while it is pending');
+      let g2 = 0;
+      while (G.save.pump(0) && g2++ < 10000) { /* slices */ }
+      t.ok(got && got.ok && got.bytes > 0, 'done() gets the result once the slot is written');
+      t.eq(n, 1); t.eq(G.save.pending(), null);
+      t.eq(G.save.slots().find((e) => e.slot === 'soon').tick, tickNow, 'the slot holds the moment of the request');
+      t.ok(G.save.fromSlot('soon').ok);
+      t.eq(G.debug.hash(), hashNow, 'and loads as that moment');
+      // slotText + load (the menu's two halves) == fromSlot
+      G.sim.step(10);
+      const txt = G.save.slotText('soon');
+      t.ok(typeof txt === 'string' && txt.charAt(0) === '{', 'slotText is the uncompressed JSON');
+      t.ok(G.save.load(txt).ok);
+      t.eq(G.debug.hash(), hashNow, 'slotText + load == fromSlot');
+      t.eq(G.save.slotText('no such slot'), null);
+      // a slot function before the slices are done finishes it at once
+      got = null;
+      G.save.toSlotSoon('soon', {}, (res) => { got = res; });
+      t.ok(G.save.hasSlot('soon') && got && got.ok, 'hasSlot() flushes it');
+      G.save.background = false;
+      got = null;
+      const r2 = G.save.toSlotSoon('soon', {}, (res) => { got = res; });
+      t.ok(r2.ok && !r2.pending && got === r2, 'headless: written at once, done() called before it returns');
+      G.save.deleteSlot('soon');
+      G.save.autosave = true;
+    }
     G.save.background = false;
     {
       const text = G.lz.toAscii(G.save.serialize()), pk = G.lz.packer(text);

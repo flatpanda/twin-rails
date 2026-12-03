@@ -97,14 +97,17 @@
     /**
      * Frame driver: advance the sim by real elapsed time `dtMs` at the current
      * speed, spending at most `budgetMs` (ticks that do not fit are dropped,
-     * i.e. the game slows down instead of spiralling).
+     * i.e. the game slows down instead of spiralling). At most `maxTicks`
+     * (default speed x 4) are owed at once: more is dropped too.
+     * ticksDropped tells how many whole ticks this call let go.
      * @returns {number} ticks executed
      */
-    advance: function (dtMs, budgetMs) {
+    advance: function (dtMs, budgetMs, maxTicks) {
+      S.ticksDropped = 0;
       if (S.speed === 0 || !G.state) { S.ticksLastFrame = 0; return 0; }
       acc += dtMs * C.TICKS_PER_SEC * S.speed / 1000;
-      var max = S.speed * 4;
-      if (acc > max) acc = max;
+      var max = maxTicks || S.speed * 4;
+      if (acc > max) { S.ticksDropped = Math.floor(acc - max); acc = max; }
       var n = 0, now = G.platform.now, t0 = now(), t = t0;
       while (acc >= 1) {
         S.tick();
@@ -113,12 +116,14 @@
         var t1 = now();
         S.tickMs += ((t1 - t) - S.tickMs) * 0.05;
         t = t1;
-        if (t1 - t0 > budgetMs) { acc = acc % 1; break; }
+        if (t1 - t0 > budgetMs) { S.ticksDropped += Math.floor(acc); acc = acc % 1; break; }
       }
       S.alpha = acc;
       S.ticksLastFrame = n;
       return n;
     },
+    /** Whole ticks the last advance() let go (its budget or its cap). */
+    ticksDropped: 0,
   };
   var acc = 0, inTick = false, deferred = [];
   function runDeferred() {

@@ -384,23 +384,39 @@
     tileValue[i] = v;
     tileMark[i] = mark;
   }
+  // The summed-area table and the totals are made row by row from the top: rows above the
+  // first tile whose figures changed come out as they were, so only that row and the ones below
+  // it are made again, from the running totals kept at the start of every row (run*: the same
+  // sums in the same order, so the same figures to the last bit), and nothing at all when no
+  // figure changed. A guest's mood update reads the table, and something on the map changes
+  // about every other tick: mostly litter on a path, which scores nothing.
+  var runScore = [], runValue = [], runCount = [], runMarks = [];
   function refresh() {
     if (!dirtyAll && !dirty) return;
-    var W = M.W, H = M.H, x, y;
+    var W = M.W, H = M.H, x, y, w1 = W + 1;
     if (dirtyAll || tileScore.length !== W * H) {
       tileScore = new Array(W * H);
       tileValue = new Array(W * H);
       tileMark = new Array(W * H);
+      integ = new Float64Array(w1 * (H + 1));
+      runScore = new Array(H + 1); runValue = new Array(H + 1); runCount = new Array(H + 1); runMarks = new Array(H + 1);
+      runScore[0] = 0; runValue[0] = 0; runCount[0] = 0; runMarks[0] = 0;
       dirty = { x0: 0, y0: 0, x1: W - 1, y1: H - 1 };
     }
+    var from = H, all = dirty.x0 <= 0 && dirty.y0 <= 0 && dirty.x1 >= W - 1 && dirty.y1 >= H - 1;
     for (y = Math.max(0, dirty.y0); y <= Math.min(H - 1, dirty.y1); y++) {
-      for (x = Math.max(0, dirty.x0); x <= Math.min(W - 1, dirty.x1); x++) recalcTile(x, y);
+      for (x = Math.max(0, dirty.x0); x <= Math.min(W - 1, dirty.x1); x++) {
+        var t = y * W + x, s0 = tileScore[t], v0 = tileValue[t], m0 = tileMark[t];
+        recalcTile(x, y);
+        if (y < from && (!Object.is(s0, tileScore[t]) || !Object.is(v0, tileValue[t]) || m0 !== tileMark[t])) from = y;
+      }
     }
-    var w1 = W + 1, score = 0, value = 0, count = 0, marks = 0;
-    integ = new Array(w1 * (H + 1));
-    for (x = 0; x <= W; x++) integ[x] = 0;
-    for (y = 0; y < H; y++) {
+    if (all) from = 0;
+    if (from >= H) { dirty = null; dirtyAll = false; return; }
+    var score = runScore[from], value = runValue[from], count = runCount[from], marks = runMarks[from];
+    for (y = from; y < H; y++) {
       var row = 0;
+      runScore[y] = score; runValue[y] = value; runCount[y] = count; runMarks[y] = marks;
       integ[(y + 1) * w1] = 0;
       for (x = 0; x < W; x++) {
         var i = y * W + x;
@@ -412,6 +428,7 @@
       }
       score += row;
     }
+    runScore[H] = score; runValue[H] = value; runCount[H] = count; runMarks[H] = marks;
     totals = { count: count, score: score, value: Math.round(value), landmarks: (marks & 1) + ((marks >> 1) & 1) + ((marks >> 2) & 1) };
     dirty = null;
     dirtyAll = false;

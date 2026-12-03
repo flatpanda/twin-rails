@@ -6,7 +6,7 @@
   var root = typeof globalThis !== 'undefined' ? globalThis : this;
   var G = root.G = root.G || {};
 
-  G.VERSION = '1.0.0';
+  G.VERSION = '1.1.0';
   /**
    * Save format version of the whole document; bump it when a build writes
    * saves an older build must not open, and register a migration when the

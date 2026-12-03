@@ -32,16 +32,29 @@
    * Brightness-adjusted colour. f < 1 darkens (multiplies), f > 1 lightens
    * towards white. Cached per (colour, f rounded to 1/64).
    */
+  // (per colour an array by step: no key string is built for the hundreds of faces a frame shades)
+  var shadeArr = new Map();
   X.shade = function (hex, f) {
-    var q = Math.round(f * 64), key = hex + q, s = shadeCache[key];
+    var q = Math.round(f * 64), arr, s;
+    if (q >= 0 && q < 512) {
+      arr = shadeArr.get(hex);
+      if (arr === undefined) { if (shadeArr.size > 8192) shadeArr.clear(); shadeArr.set(hex, arr = []); }
+      s = arr[q];
+      if (s !== undefined) return s;
+      return (arr[q] = shadeOf(hex, q));
+    }
+    return shadeOf(hex, q);
+  };
+  function shadeOf(hex, q) {
+    var key = hex + q, s = shadeCache[key];
     if (s) return s;
     var c = X.rgb(hex), r, g, b;
-    f = q / 64;
+    var f = q / 64;
     if (f <= 1) { r = c[0] * f; g = c[1] * f; b = c[2] * f; }
     else { var t = Math.min(1, f - 1); r = c[0] + (255 - c[0]) * t; g = c[1] + (255 - c[1]) * t; b = c[2] + (255 - c[2]) * t; }
     s = shadeCache[key] = X.hex(r, g, b);
     return s;
-  };
+  }
   /** Linear blend of two hex colours. */
   X.mix = function (a, b, t) {
     var p = X.rgb(a), q = X.rgb(b);
@@ -115,8 +128,11 @@
   function retire(cv) { if (spare.length < SPARE_MAX && spare.indexOf(cv) < 0) { spare.push(cv); spareAt = frameNo; } }
   var budgeted = false, inlineLeft = 0, queue = [];   // see SP.ready
 
-  function atlasFor(k) {
-    return atlases[k] || (atlases[k] = { k: k, pages: [], live: [], bytes: 0, used: frameNo, packedAt: -1e9, made: 0, madeAt: 0, quiet: 0, gap: PACK_GAP, moving: null });
+  // (composites, SP.compose, have pages of their own: 'c' + k. Their parts keep the pages and
+  // the places they would have without them, and so the very same pixels.)
+  function atlasFor(k, tag) {
+    var id = tag ? tag + k : k;
+    return atlases[id] || (atlases[id] = { k: k, pages: [], live: [], bytes: 0, used: frameNo, packedAt: -1e9, made: 0, madeAt: 0, quiet: 0, gap: PACK_GAP, moving: null });
   }
   // Shelf packing: rows of equal height (rounded up to 8 px) filled left to right.
   function alloc(at, w, h, from) {
@@ -293,11 +309,33 @@
     s.spec = spec;
     return s;
   }
+  // Specs whose make() runs inside a budgeted frame: at most SP.makeMs of them a frame (some art
+  // builds its pixels to know a sprite's size, a few ms a sprite on a slow machine: the classic
+  // path items after an art skin switch took 60 of a 200 ms frame). Past that, get() hands out a
+  // LAZY sprite: in the cache under its key, sized 0 and with no spec until ready() (or anything
+  // that makes its pixels) has time for its make(). Until then it is drawn like a sprite whose
+  // pixels are not made yet (a stand-in from another scale or nothing).
+  var makeFrame = -1, makeSpent = 0;
+  function makeLeft() {
+    if (makeFrame !== frameNo) { makeFrame = frameNo; makeSpent = 0; }
+    return makeSpent < SP.makeMs;
+  }
+  function resolveLazy(s) {
+    var make = s.lazy, t0 = G.platform.now();
+    s.lazy = null;
+    sizeInto(s, make(), s.k);
+    if (budgeted) makeSpent += G.platform.now() - t0;
+    SP.lazyMade++;
+  }
   // Rasterise sprite s (sized by sizeInto) into an atlas slot of its scale.
   function rasterInto(s) {
+    if (s.lazy) resolveLazy(s);
     var spec = s.spec, k = s.k, cw = s.sw, ch = s.sh;
+    // a composite (SP.compose) copies the pixels of its parts: they are made first, before this
+    // sprite's slot is clipped for drawing (a part made inside that clip would come out empty)
+    if (spec.deps) for (var n = 0; n < spec.deps.length; n++) if (!spec.deps[n].img) rasterInto(spec.deps[n]);
     var axd = Math.round(s.ax * k), ayd = Math.round(s.ay * k);
-    var at = atlasFor(k), slot;
+    var at = atlasFor(k, spec.deps ? 'c' : ''), slot;
     if (cw > BIG_SPRITE || ch > BIG_SPRITE) {
       makeRoom(cw * ch * 4, at);
       var cv = makeCanvas(cw, ch);
@@ -325,7 +363,7 @@
     return s;
   }
   function newSprite(key) {
-    return { img: null, sx: 0, sy: 0, sw: 0, sh: 0, k: 1, w: 0, h: 0, ax: 0, ay: 0, key: key, spec: null, used: 0, want: -1, queued: false, big: false, made: false, inLive: false };
+    return { img: null, sx: 0, sy: 0, sw: 0, sh: 0, k: 1, w: 0, h: 0, ax: 0, ay: 0, key: key, spec: null, lazy: null, used: 0, want: -1, queued: false, big: false, made: false, inLive: false, cid: 0 };
   }
   /**
    * Rasterise a sprite spec at scale k without caching it.
@@ -348,6 +386,18 @@
     }
     queue.splice(0, i);
     return queue.length;
+  }
+
+  // Composites: several sprites of one scale drawn as one (SP.compose).
+  var cidNext = 0;
+  function composeDraw(c) {
+    // device px, no scaling: every part lands on whole pixels, as its own blit would
+    var m = c.getTransform(), spec = this, deps = spec.deps;
+    c.setTransform(1, 0, 0, 1, m.e, m.f);
+    for (var n = 0; n < deps.length; n++) {
+      var p = deps[n];
+      if (p.img) c.drawImage(p.img, p.sx, p.sy, p.sw, p.sh, spec.dx[n] - Math.round(p.ax * p.k), spec.dy[n] - Math.round(p.ay * p.k), p.sw, p.sh);
+    }
   }
 
   var SP = G.sprites = {
@@ -374,11 +424,15 @@
       key = SP.prefix + key;
       var id = key + '@' + k, s = sprites.get(id);
       if (s) return s;
-      s = sizeInto(newSprite(key), make(), k);
+      s = newSprite(key);
+      sprites.set(id, s);
+      if (budgeted && !makeLeft()) { s.lazy = make; s.k = k; SP.lazyAsked++; return s; }
+      var t0 = budgeted ? G.platform.now() : 0;
+      sizeInto(s, make(), k);
+      if (budgeted) makeSpent += G.platform.now() - t0;
       // inside a budgeted frame the pixels are made when the sprite is first
       // drawn (ready), so that the frame's budget decides, not the caller
-      if (!budgeted) rasterInto(s);
-      sprites.set(id, s);
+      else rasterInto(s);
       return s;
     },
     /** Re-rasterise a sprite whose pixels were dropped, now. */
@@ -399,6 +453,10 @@
      */
     ready: function (s) {
       if (s.img) return true;
+      if (s.lazy) {
+        if (budgeted && !makeLeft()) return false;
+        resolveLazy(s);
+      }
       if (!budgeted || (inlineLeft > 0 && !queue.length)) { inlineLeft--; rasterInto(s); return true; }
       s.want = frameNo;
       if (!s.queued) { s.queued = true; queue.push(s); }
@@ -468,6 +526,10 @@
     areaMax: 1500000,
     /** false: no stand-ins from other scales (a missing sprite is not drawn). */
     useAlt: true,
+    /** ms of sprite specs (make()) a budgeted frame runs before get() hands out lazy sprites. */
+    makeMs: 6,
+    /** Lazy sprites handed out, and resolved, since the start (counters for measurements). */
+    lazyAsked: 0, lazyMade: 0,
     /** Sprites made at once per budgeted frame before the queue takes over. */
     inline: 2,
     /** Sprites rasterised since the start (a counter for measurements). */
@@ -503,7 +565,7 @@
     prefix: 'flat:',
     count: function () { return sprites.size; },
     /** Mark scale k as in use this frame (keeps its atlas from being dropped). */
-    touch: function (k) { var at = atlases[k]; if (at) at.used = frameNo; },
+    touch: function (k) { var at = atlases[k]; if (at) at.used = frameNo; at = atlases['c' + k]; if (at) at.used = frameNo; },
     /**
      * Advance the cache clock; called once per rendered frame. Every few
      * seconds the pixels of scales no view has drawn for about half a minute
@@ -539,6 +601,30 @@
       return { sprites: sprites.size, pages: pages, scales: scales, bytes: totalBytes };
     },
     raster: raster,
+    /** A number of its own for sprite s (keys of composites). */
+    cid: function (s) { return s.cid || (s.cid = ++cidNext); },
+    /**
+     * One sprite made of `parts` (sprites of scale k, drawn in that order),
+     * part n with its anchor dx[n], dy[n] DEVICE px from the composite's
+     * anchor: blitted at a position, it shows exactly what the parts blitted
+     * one by one at their own positions would show (each part keeps its own
+     * whole-pixel offset), in one draw call. Not cached by key: the caller
+     * keeps it (it is an ordinary handle otherwise: ready / alt / blit).
+     */
+    compose: function (parts, dx, dy, k) {
+      var L = 1e9, T = 1e9, Rr = -1e9, B = -1e9, n, p, x, y;
+      for (n = 0; n < parts.length; n++) {
+        p = parts[n];
+        x = dx[n] - Math.round(p.ax * k); y = dy[n] - Math.round(p.ay * k);
+        if (x < L) L = x; if (y < T) T = y;
+        if (x + p.sw > Rr) Rr = x + p.sw; if (y + p.sh > B) B = y + p.sh;
+      }
+      var s = newSprite('');
+      s.spec = { deps: parts.slice(), dx: dx.slice(0, parts.length), dy: dy.slice(0, parts.length), draw: composeDraw };
+      s.sw = Rr - L; s.sh = B - T; s.k = k;
+      s.w = s.sw / k; s.h = s.sh / k; s.ax = -L / k; s.ay = -T / k;
+      return s;
+    },
   };
 
   // ----------------------------------------------------------------- iso pen
@@ -567,16 +653,35 @@
     /** Stroke every filled face with this colour (null = no outline). */
     this.outline = null;
     this.outlineWidth = 0.6;
+    /**
+     * Cull range: with cull on, what lies wholly left of xa or right of xb
+     * (L-px, pen coordinates) is not drawn at all. For a pen drawing through
+     * a clip of that column (the moving parts of a ride, drawn once per
+     * column strip, 40-rides.ui.js): a shape the clip hides whole changes no
+     * pixel, and its path and fill cost the frame time. Keep a margin of a
+     * few L-px for strokes. Only box, poly (face, prism, cyl, cone, frustum),
+     * line, path, disc and ball cull; what is drawn on ctx directly does not.
+     */
+    this.cull = false;
+    this.xa = -1e9;
+    this.xb = 1e9;
   }
   var P = Pen.prototype;
+  /** Is the L-px column range [a, b] wholly outside the cull range? */
+  P.out = function (a, b) { return this.cull && (b < this.xa || a > this.xb); };
   P.sx = function (x, y) { return I.sx(x, y, this.rot); };
   P.sy = function (x, y, z) { return I.sy(x, y, z, this.rot); };
 
   /** Fill (and optionally stroke) a 3D polygon given as [x,y,z, x,y,z, ...]. */
   P.poly = function (pts, fill, stroke, lineWidth) {
-    var c = this.ctx, r = this.rot;
+    var c = this.ctx, r = this.rot, i;
+    if (this.cull) {
+      var lo = 1e9, hi = -1e9;
+      for (i = 0; i < pts.length; i += 3) { var qx = I.sx(pts[i], pts[i + 1], r); if (qx < lo) lo = qx; if (qx > hi) hi = qx; }
+      if (hi < this.xa || lo > this.xb) return;
+    }
     c.beginPath();
-    for (var i = 0; i < pts.length; i += 3) {
+    for (i = 0; i < pts.length; i += 3) {
       var px = I.sx(pts[i], pts[i + 1], r), py = I.sy(pts[i], pts[i + 1], pts[i + 2], r);
       if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
     }
@@ -618,6 +723,7 @@
     var r = this.rot, c = this.ctx;
     var ua = I.u(x0, y0, r), ub = I.u(x1, y1, r), va = I.v(x0, y0, r), vb = I.v(x1, y1, r);
     var u0 = Math.min(ua, ub), u1 = Math.max(ua, ub), v0 = Math.min(va, vb), v1 = Math.max(va, vb);
+    if (this.cull && ((u1 - v0) * 32 < this.xa || (u0 - v1) * 32 > this.xb)) return;
     var self = this;
     function quad(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, fill) {
       c.beginPath();
@@ -704,6 +810,7 @@
   /** Flat-shaded ball: radius r in tiles, centred at height z. */
   P.ball = function (cx, cy, z, r, color) {
     var c = this.ctx, px = this.sx(cx, cy), py = this.sy(cx, cy, z), pr = r * 45;
+    if (this.cull && (px + pr < this.xa || px - pr > this.xb)) return;
     c.beginPath(); c.arc(px, py, pr, 0, Math.PI * 2);
     c.fillStyle = X.shade(color, 0.8); c.fill();
     c.beginPath(); c.arc(px - pr * 0.18, py - pr * 0.2, pr * 0.72, 0, Math.PI * 2);
@@ -714,6 +821,7 @@
   /** Horizontal disc (ellipse on screen), radius r in tiles. */
   P.disc = function (cx, cy, z, r, fill, stroke) {
     var c = this.ctx;
+    if (this.cull) { var dx = this.sx(cx, cy); if (dx + r * 45.25 < this.xa || dx - r * 45.25 > this.xb) return; }
     c.beginPath();
     c.ellipse(this.sx(cx, cy), this.sy(cx, cy, z), r * 45.25, r * 22.63, 0, 0, Math.PI * 2);
     if (fill) { c.fillStyle = fill; c.fill(); }
@@ -724,6 +832,7 @@
   /** 3D line segment. */
   P.line = function (x0, y0, z0, x1, y1, z1, color, width) {
     var c = this.ctx;
+    if (this.cull) { var la = this.sx(x0, y0), lb = this.sx(x1, y1); if (Math.max(la, lb) < this.xa || Math.min(la, lb) > this.xb) return; }
     c.beginPath();
     c.moveTo(this.sx(x0, y0), this.sy(x0, y0, z0));
     c.lineTo(this.sx(x1, y1), this.sy(x1, y1, z1));
@@ -733,9 +842,14 @@
   };
   /** Polyline through [x,y,z, ...]. */
   P.path = function (pts, color, width) {
-    var c = this.ctx;
+    var c = this.ctx, i;
+    if (this.cull) {
+      var lo = 1e9, hi = -1e9;
+      for (i = 0; i < pts.length; i += 3) { var qx = this.sx(pts[i], pts[i + 1]); if (qx < lo) lo = qx; if (qx > hi) hi = qx; }
+      if (hi < this.xa || lo > this.xb) return;
+    }
     c.beginPath();
-    for (var i = 0; i < pts.length; i += 3) {
+    for (i = 0; i < pts.length; i += 3) {
       var px = this.sx(pts[i], pts[i + 1]), py = this.sy(pts[i], pts[i + 1], pts[i + 2]);
       if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
     }

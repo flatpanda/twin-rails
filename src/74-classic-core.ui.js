@@ -371,7 +371,7 @@
   }
   // Canvases for stampBuf by size class (16 px steps), each with the cache
   // frame it was last written in.
-  const stampPool = new Map(), stampStats = { stamps: 0, reused: 0, made: 0 };
+  const stampPool = new Map(), stampStats = { stamps: 0, reused: 0, made: 0, kept: 0, fromKept: 0 };
   const STAMP_MAX = 96, STAMP_CLASS = 8;
   let stampN = 0;
   /**
@@ -384,9 +384,33 @@
    * part (or putImageData into the atlas page) stalled every frame on the
    * copy still pending from the last draw (+1.5 ms a frame, measured).
    */
+  // A picture stamped again (a coaster rider, every frame on the screen: about 50 putImageData a
+  // frame, the largest cost of a classic park's frame on a slow machine) gets a canvas of its
+  // own on its second stamp, the same size and with the same pixels as the pooled canvas it
+  // would go through, so it draws the very same; later stamps only draw it. Kept per pixel array
+  // (b.d): the pictures stamped here never change after they are made. At most KEPT_MAX.
+  const kept = new WeakMap(), keptLru = new Map(), KEPT_MAX = 256;
   function stampBuf(c, b, dx, dy, dw, dh) {
     if (!b.w || !b.h) return;
     const cw = (b.w + 16) & ~15, ch = (b.h + 16) & ~15, key = cw * 4096 + ch, now = G.sprites ? G.sprites.frame : 0;
+    let kp = kept.get(b.d);
+    if (kp && kp.w === b.w && kp.h === b.h) {
+      if (!kp.cv && kp.seen !== now) {
+        kp.cv = G.gfx.makeCanvas(cw, ch);
+        const img = new ImageData(cw, ch), d32 = new Uint32Array(img.data.buffer);
+        for (let y = 0; y < b.h; y++) d32.set(b.d.subarray(y * b.w, (y + 1) * b.w), y * cw);
+        kp.cv.getContext('2d').putImageData(img, 0, 0, 0, 0, b.w, b.h);
+        keptLru.set(kp, true);
+        if (keptLru.size > KEPT_MAX) { const old = keptLru.keys().next().value; keptLru.delete(old); old.cv = null; }
+        stampStats.kept++;
+      }
+      if (kp.cv) {
+        keptLru.delete(kp); keptLru.set(kp, true);
+        stampStats.stamps++; stampStats.fromKept++;
+        c.drawImage(kp.cv, 0, 0, b.w, b.h, dx, dy, dw, dh);
+        return;
+      }
+    } else kept.set(b.d, kp = { w: b.w, h: b.h, cv: null, seen: now });
     let list = stampPool.get(key), e = null;
     if (!list) stampPool.set(key, list = []);
     for (let n = 0; n < list.length; n++) if (now - list[n].at >= 2) { e = list[n]; break; }
@@ -427,6 +451,305 @@
     b.ell(cx, cy, rx, ry, (x, y) => (b.get(x, y) ? 0 : c));
   }
 
+  // ------------------------------------------------------ material textures
+  // A's sprites never show a plain block of colour: every surface carries a
+  // dither, speckle or a material pattern. The vector art (rides, stalls,
+  // huts, walls, track stations) gets the same through these materials. A
+  // material is a brightness factor per texel, f(u, w), on a 32 x 16 texel
+  // tile that repeats (f < 1 darkens toward black, f > 1 lightens toward
+  // white, as A's shade does). Two ways to lay it on:
+  //   * canvas art: overlay(mat, slope, s) is a CanvasPattern of black and
+  //     white texels with alpha, filled over a face that was just filled
+  //     with its plain colour (the same path again). One pattern per
+  //     material, slope and device scale (a few dozen in all), made once;
+  //     the texels are device-aligned (texel = round(s) device px), so the
+  //     pattern stays crisp in every zoom;
+  //   * Buf art (2 px per L-px): bufTex(R, i, mat, slope) -> fn(x, y), the
+  //     ramp step i moved up or down per L-px by the same factors.
+  // slope: the face's horizontal direction on screen, 0 level, 1 running
+  // down to the right (2:1), -1 running up to the right; rows of planks,
+  // shingles and bricks follow it. The patterns are made once and do not
+  // depend on the colour under them (a few dozen for a whole park): the
+  // static layers lay them into cached sprites, a moving part at the
+  // closest zooms lays the same overlay after its plain fill (overlays(s)
+  // looks them up without building a key); no texel is computed per frame.
+  const MW = 32, MH = 16;
+  const B4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  const bay = (u, w) => (B4[((w & 3) << 2) | (u & 3)] + 0.5) / 16;
+  const ph = (u, w, s) => hn(((u % MW) + MW) % MW, ((w % MH) + MH) % MH, s);
+  // smooth value noise that repeats on the tile (cell c texels; c divides 16)
+  function pn(u, w, s, c) {
+    const nx = MW / c, ny = MH / c, x = u / c, y = w / c, xi = Math.floor(x), yi = Math.floor(y);
+    const fx = x - xi, fy = y - yi, sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const g = (i, j) => hn(((i % nx) + nx) % nx, ((j % ny) + ny) % ny, s);
+    const a = g(xi, yi), b = g(xi + 1, yi), cc = g(xi, yi + 1), d = g(xi + 1, yi + 1);
+    return a + (b - a) * sx + (cc - a) * sy + (a - b - cc + d) * sx * sy;
+  }
+  // a continuous offset v (about -1..1) -> -1, 0 or +1 through the ordered dither
+  const q3 = (v, u, w) => { const t = v + (bay(u, w) - 0.5) * 0.9; return t > 0.55 ? 1 : t < -0.55 ? -1 : 0; };
+  // Voronoi clumps (leaves): distance to the nearest and the second jittered centre (cells of c texels)
+  function cells(u, w, c, s) {
+    const nx = MW / c, ny = MH / c, cx = Math.floor(u / c), cy = Math.floor(w / c);
+    let d1 = 1e9, d2 = 1e9, ox = 0, oy = 0;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const gx = cx + i, gy = cy + j, wx = ((gx % nx) + nx) % nx, wy = ((gy % ny) + ny) % ny;
+      const px = gx * c + 0.5 + hn(wx, wy, s) * (c - 1), py = gy * c + 0.5 + hn(wx, wy, s + 7) * (c - 1);
+      const dx = u + 0.5 - px, dy = w + 0.5 - py, d = Math.hypot(dx, dy);
+      if (d < d1) { d2 = d1; d1 = d; ox = dx; oy = dy; } else if (d < d2) d2 = d;
+    }
+    return [d1, d2, ox, oy];
+  }
+  // one texel of a sparse dither: about a quarter of the texels a little darker
+  // (the ordered dither jittered by a hash, so that no regular screen shows)
+  const fine = (u, w) => (0.6 * bay(u, w) + 0.4 * ph(u, w, 15) < 0.25 ? 0.93 : 1);
+  // Board rows of 4 texels on a level face, along an iso axis (s = +1: the
+  // rows run down to the right, -1: up to the right) with a clean 2:1 step:
+  // a = 2w - s u is constant along a board, b = 2w + s u along its end.
+  // A dark gap under each board, a lit upper edge, staggered butt joints
+  // that follow the other axis, a tone per board and a fine dither.
+  function deck(u, w, sl) {
+    const s = sl < 0 ? -1 : 1, a = 2 * w - s * u, b = 2 * w + s * u;
+    const row = Math.floor(a / 8), y = a - row * 8;
+    if (y >= 6) return 0.72;
+    const off = Math.floor(hn(row & 3, 0, 61) * 32);
+    if (((b + off) & 31) < 2) return 0.78;
+    const tone = 0.94 + 0.1 * hn(row & 3, 0, 62);
+    return tone * (y < 2 ? 1.08 : fine(u, w));
+  }
+  const MATF = {
+    // Buf art (A's ramps, 2 px per L-px): a soft mottle through the dither
+    mottle(u, w) { return 1 + 0.06 * q3((pn(u, w, 11, 4) - 0.5) * 1.8 + (ph(u, w, 12) - 0.5) * 0.9, u, w); },
+    // paint, plaster, painted metal and timber: a mottled two-tone dither,
+    // a darker texel in every 2 x 2 and a lighter tone between (visible on
+    // dark colours as on light ones: no plain run of one colour anywhere)
+    grain(u, w) {
+      const d = 0.27 + 0.4 * pn(u, w, 11, 4) + 0.12 * (ph(u, w, 12) - 0.5);
+      return 0.65 * bay(u, w) + 0.35 * ph(u, w, 14) < d ? 0.9 : ph(u, w, 13) > 0.85 ? 1.09 : 1.04;
+    },
+    // fabric (awnings, canopies, tents, flags): a diagonal twill, a dark
+    // thread every fourth texel and a lit one between, over a soft mottle
+    canvas(u, w) {
+      const k = (u - w) & 3, m = 1 + 0.04 * q3((pn(u, w, 22, 8) - 0.5) * 1.6, u, w);
+      return (k === 0 ? 0.86 : k === 2 ? 1.08 : k === 1 ? 0.96 : 1) * m;
+    },
+    // concrete and stone tops: sparse dark and light specks on a mottle
+    speck(u, w) { const t = ph(u, w, 31); return t < 0.1 ? 0.84 : t > 0.94 ? 1.1 : (1 + 0.05 * q3((pn(u, w, 32, 4) - 0.5) * 1.7, u, w)) * fine(u, w); },
+    // gravel and sand: dense specks
+    gravel(u, w) { const t = ph(u, w, 41); return t < 0.2 ? 0.84 : t > 0.84 ? 1.12 : 1 + 0.05 * q3((pn(u, w, 42, 2) - 0.5) * 1.6, u, w); },
+    // lawn: short dark blades (two texels tall) and light tips on a mottle
+    grass(u, w) {
+      const t = ph(u, w, 45);
+      if (t < 0.13) return 0.8;
+      if (ph(u, w + 1, 45) < 0.13) return 0.88;
+      return t > 0.9 ? 1.13 : 1 + 0.05 * q3((pn(u, w, 46, 4) - 0.5) * 1.7, u, w);
+    },
+    // clipped foliage: round clumps lit on their upper left, shaded on the
+    // lower right, dark hollows where they meet, broken up by a fine noise
+    leaf(u, w) {
+      const r = cells(u, w, 4, 51), d1 = r[0], gap = r[1] - d1, n = ph(u, w, 52);
+      if (gap < 0.45 && n < 0.75) return 0.64;
+      const lit = -(r[2] * 0.8 + r[3] * 1.2) / 2.2 + (n - 0.5) * 0.9 + (pn(u, w, 53, 2) - 0.5) * 0.8;
+      return lit > 0.45 ? 1.2 : lit > 0.05 ? 1.05 : lit > -0.45 ? 0.9 : 0.76;
+    },
+    // boards on an upright face: rows of 4 texels (they follow the face's
+    // slope), a dark gap, a lit upper edge, upright butt joints, grain
+    plank(u, w) {
+      const row = Math.floor(w / 4), y = w & 3, len = 16, off = Math.floor(hn(row & 3, 0, 61) * len);
+      if (y === 3) return 0.7;
+      const x = ((u + off) % len + len) % len;
+      if (x === 0) return 0.76;
+      const tone = 0.95 + 0.1 * hn((u + off - x) / len & 1, row & 3, 62);
+      return tone * (y === 0 ? 1.08 : fine(u, w)) * (ph(u, w, 63) < 0.08 ? 0.9 : 1);
+    },
+    // boards on a level face (decks, floors, platforms): see deck()
+    deck,
+    // a post or a narrow upright of timber: the grain runs up it, a tone
+    // per texel column in runs of 8, dark streaks and a lit one now and then
+    vgrain(u, w) {
+      const c = hn(u & 31, (w >> 3) & 1, 64);
+      return c < 0.3 ? 0.86 : c > 0.82 ? 1.08 : c > 0.56 ? 0.95 : fine(u, w);
+    },
+    // roof shingles and tiles: rows of 4 texels, the lower edge in shadow, staggered joints
+    shingle(u, w) {
+      const row = Math.floor(w / 4), y = w & 3, x = (u + (row & 1) * 4) & 7;
+      if (y === 3) return 0.72;
+      if (x === 0) return 0.82;
+      const tone = 0.94 + 0.12 * hn(((u + (row & 1) * 4) >> 3) & 3, row & 3, 71);
+      return tone * (y === 0 ? 1.1 : fine(u, w));
+    },
+    // brick and block courses: rows of 4, mortar joints, a lit upper edge
+    brick(u, w) {
+      const row = Math.floor(w / 4), y = w & 3, x = (u + (row & 1) * 4) & 7;
+      if (y === 3 || x === 0) return 0.8;
+      const tone = 0.95 + 0.1 * hn(((u + (row & 1) * 4) >> 3) & 3, row & 3, 81);
+      return tone * (y === 0 ? 1.07 : fine(u, w));
+    },
+    // sheet metal: bands of 8 texels with a lit upper seam and a shadowed lower one
+    metal(u, w) { const y = w & 7; return y === 0 ? 1.16 : y === 7 ? 0.84 : (1 + 0.04 * q3((ph(u, w, 91) - 0.5) * 1.2, u, w)) * fine(u, w); },
+    // paving slabs: an iso grid of joints (no slope: the grid is drawn in screen space)
+    paving(u, w) {
+      const a = ((u >> 1) + w) & 7, b = ((u >> 1) - w) & 7;
+      if (a === 0 || b === 0) return 0.82;
+      const t = ph(u, w, 101);
+      return t < 0.06 ? 0.9 : t > 0.96 ? 1.08 : fine(u, w);
+    },
+    // glass: diagonal glints
+    glass(u, w) { const x = ((u - 2 * w) % MW + MW) % MW; return x < 2 ? 1.22 : x > 12 && x < 14 ? 1.12 : 1; },
+    // shade dithers, laid over a part of a face (no colour of their own):
+    // a fold or a seam of fabric in light shadow, in deeper shadow, and lit
+    shade1(u, w) { return (u + w) & 1 ? 0.85 : 1; },
+    shade2(u, w) { return (u + w) & 1 ? 0.74 : 0.87; },
+    lit1(u, w) { return (u + w) & 1 ? 1 : 1.16; },
+  };
+  // materials whose rows follow the face's slope (the others ignore it);
+  // FREE: a material that reads the slope itself (no shear of its rows)
+  const SLOPED = { plank: 1, shingle: 1, brick: 1, metal: 1, deck: 1 };
+  const FREE = { deck: 1 };
+  /** factor of material mat at texel (x, y) of the screen, face slope sl */
+  function matF(mat, x, y, sl) {
+    const f = MATF[mat];
+    if (!f) return 1;
+    if (FREE[mat]) return f(x, y, sl);
+    return SLOPED[mat] && sl ? f(x, y - sl * Math.floor(x / 2)) : f(x, y);
+  }
+  const OVL = new Map();
+  /**
+   * The overlay pattern of material mat (null where there is no canvas):
+   * fill it over a face just filled with its colour. sl: slope (-1, 0, 1);
+   * s: device px per L-px of the context (kOf).
+   */
+  function overlay(mat, sl, s) {
+    if (!MATF[mat]) return null;
+    sl = SLOPED[mat] ? (sl | 0) : 0;
+    const t = Math.max(1, Math.round(s || 1)), key = mat + '|' + sl + '|' + Math.round((s || 1) * 64);
+    let p = OVL.get(key);
+    if (p !== undefined) return p;
+    p = null;
+    try {
+      if (G.gfx && G.gfx.makeCanvas && typeof ImageData !== 'undefined') {
+        const w = MW * t, h = MH * t, cv = G.gfx.makeCanvas(w, h), x = cv.getContext('2d');
+        const img = new ImageData(w, h), d = img.data;
+        for (let v = 0; v < MH; v++) for (let u = 0; u < MW; u++) {
+          const f = matF(mat, u, v, sl);
+          if (f === 1) continue;
+          const c = f < 1 ? 0 : 255, a = Math.round(Math.min(1, f < 1 ? 1 - f : f - 1) * 255);
+          for (let j = 0; j < t; j++) for (let i = 0; i < t; i++) {
+            const o = ((v * t + j) * w + u * t + i) * 4;
+            d[o] = d[o + 1] = d[o + 2] = c; d[o + 3] = a;
+          }
+        }
+        x.putImageData(img, 0, 0);
+        p = x.createPattern(cv, 'repeat');
+        if (p && p.setTransform && typeof DOMMatrix !== 'undefined' && s && s !== 1) p.setTransform(new DOMMatrix([1 / s, 0, 0, 1 / s, 0, 0]));
+      }
+    } catch (e) { p = null; }
+    OVL.set(key, p);
+    return p;
+  }
+  /**
+   * The overlays of one device scale s, for a drawing that lays many:
+   * set.get(mat, sl) is overlay(mat, sl, s) without building a key (an
+   * array lookup once the pattern is made). The patterns do not depend on
+   * the colour under them, so a whole park needs a few dozen of them, made
+   * once: a moving part is filled with its plain colour and then with the
+   * overlay, like a static one (no pattern is ever made per frame).
+   */
+  const OVS = new Map();
+  function overlays(s) {
+    s = s || 1;
+    const key = Math.round(s * 64);
+    let set = OVS.get(key);
+    if (!set) {
+      const m = {};
+      set = {
+        s,
+        get(mat, sl) {
+          let a = m[mat];
+          if (!a) a = m[mat] = [undefined, undefined, undefined];
+          const i = (SLOPED[mat] ? (sl | 0) : 0) + 1;
+          let p = a[i];
+          if (p === undefined) p = a[i] = overlay(mat, sl, s);
+          return p;
+        },
+      };
+      OVS.set(key, set);
+    }
+    return set;
+  }
+  /**
+   * Buf art: fn(x, y) painting ramp R at step i, moved per L-px (2 x 2 Buf
+   * px) by material mat (sl as above). The steps stay within 1..7.
+   */
+  function bufTex(R, i, mat, sl) {
+    return (x, y) => {
+      const f = matF(mat, x >> 1, y >> 1, sl);
+      let k = i + (f < 0.78 ? -2 : f < 0.965 ? -1 : f > 1.15 ? 2 : f > 1.02 ? 1 : 0);
+      k = k < 1 ? 1 : k > 7 ? 7 : k;
+      return R[k];
+    };
+  }
+  /**
+   * Buf art: break up what is still a plain block. An L-px (2 x 2 Buf px on
+   * the even grid) of one opaque colour inside a 5 x 5 block of the same
+   * colour (a band of a dithered ramp is narrower, and is left alone) takes,
+   * on stone and concrete (a grey of mid tone), A's stone speckle (a darker
+   * or lighter tone on a hash, about one in five); on paint, a sparse
+   * ordered dither of a slightly darker tone. A finish for painted pieces,
+   * run once when their sprite is made.
+   */
+  const SPK = new Map();
+  function speckTone(c, f) {
+    const key = c * 4 + (f < 0.9 ? 0 : f < 1 ? 1 : 2);
+    let v = SPK.get(key);
+    if (v === undefined) {
+      const u = unpk(c), t = tone(u, f);
+      v = pk(t[0], t[1], t[2], u[3]);
+      if (SPK.size > 8192) SPK.clear();
+      SPK.set(key, v);
+    }
+    return v;
+  }
+  function speckle(b, seed) {
+    const W = b.w >> 1, H = b.h >> 1, d = b.d, bw = b.w;
+    if (W < 5 || H < 5) return b;
+    // the colour of each whole L-px (0: mixed or clear)
+    const L = new Uint32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const o = 2 * y * bw + 2 * x, c = d[o];
+      L[y * W + x] = c >>> 24 === 255 && d[o + 1] === c && d[o + bw] === c && d[o + bw + 1] === c ? c : 0;
+    }
+    const stone = new Map();
+    const isStone = (c) => {
+      let v = stone.get(c);
+      if (v === undefined) {
+        const u = unpk(c), mx = Math.max(u[0], u[1], u[2]), mn = Math.min(u[0], u[1], u[2]), l = (u[0] + u[1] + u[2]) / 3;
+        stone.set(c, v = mx - mn < 28 && l > 55 && l < 200);
+      }
+      return v;
+    };
+    const out = [];
+    for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+      const c = L[y * W + x];
+      if (!c) continue;
+      let same = true;
+      for (let j = -2; j <= 2 && same; j++) for (let i = -2; i <= 2; i++) if (L[(y + j) * W + x + i] !== c) { same = false; break; }
+      if (!same) continue;
+      let f;
+      if (isStone(c)) { const h = hn(x, y, seed | 0); if (h > 0.13 && h < 0.92) continue; f = h <= 0.13 ? 0.86 : 1.1; }
+      else { if (B4[((y & 3) << 2) | (x & 3)] >= 3) continue; f = 0.93; }
+      out.push(y * W + x, f);
+    }
+    // (written after the scan, so that a speck does not end the block it sits in)
+    for (let k = 0; k < out.length; k += 2) {
+      const q = out[k], x = q % W, y = (q - x) / W, v = speckTone(L[q], out[k + 1]), o = 2 * y * bw + 2 * x;
+      d[o] = d[o + 1] = d[o + bw] = d[o + bw + 1] = v;
+    }
+    return b;
+  }
+  /** slope of a screen direction (dx, dy): 0 level, 1 down-right, -1 up-right */
+  const slopeOf = (dx, dy) => (Math.abs(dy) < 0.3 * Math.abs(dx) ? 0 : dx * dy > 0 ? 1 : -1);
+  const TEX = { MATF, matF, overlay, overlays, bufTex, speckle, slopeOf, SLOPED, stats: () => ({ overlays: OVL.size, sets: OVS.size }) };
+
   // Adapted from Lift Hill Tycoon (MIT), src/05_sprites.js:334-401
   // Isometric helper for 2x drawings. World units: x, y in tiles relative to
   // the anchor (tile edge = 64x32 source px per axis), z in HU (16 source px).
@@ -446,8 +769,9 @@
       const X0 = Math.min(...cs.map((c) => c[0])), X1 = Math.max(...cs.map((c) => c[0]));
       const Y0 = Math.min(...cs.map((c) => c[1])), Y1 = Math.max(...cs.map((c) => c[1]));
       const Q = (x, y, z) => [ox + (x - y) * 64, oy + (x + y) * 32 - z * 16];
-      const tex = opt.tex;
-      const fl = (i, face) => (tex ? (x, y) => tex(x, y, face, i) : R[i]);
+      const tex = opt.tex, mat = opt.mat || 'mottle';
+      // (no tex: the ramp step with the material's texture, A's soft mottle by default, unless opt.plain)
+      const fl = (i, face) => (tex ? (x, y) => tex(x, y, face, i) : opt.plain ? R[i] : bufTex(R, i, face === 't' && mat === 'plank' ? 'deck' : mat, face === 'r' ? -1 : 1));
       b.poly([Q(X0, Y1, z0), Q(X1, Y1, z0), Q(X1, Y1, z1), Q(X0, Y1, z1)], fl(opt.left == null ? 5 : opt.left, 'l'));
       b.poly([Q(X1, Y0, z0), Q(X1, Y1, z0), Q(X1, Y1, z1), Q(X1, Y0, z1)], fl(opt.right == null ? 3 : opt.right, 'r'));
       if (!opt.noTop) b.poly([Q(X0, Y0, z1), Q(X1, Y0, z1), Q(X1, Y1, z1), Q(X0, Y1, z1)], fl(opt.top == null ? 6 : opt.top, 't'));
@@ -462,7 +786,10 @@
       const bias = opt.bias || 0;
       const col = (px, py, t) => {
         const b0 = 0.62 - 0.42 * t + 0.25 * Math.sqrt(Math.max(0, 1 - t * t)) + bias;
-        return opt.tex ? opt.tex(px, py, t, b0) : sh(R, Math.max(0, Math.min(1, b0)), px, py);
+        if (opt.tex) return opt.tex(px, py, t, b0);
+        // (A's soft mottle per L-px, or opt.mat's, the lit side kept below the top step; opt.plain: A's dithered ramp alone)
+        if (opt.plain) return sh(R, Math.max(0, Math.min(1, b0)), px, py);
+        return sh(R, Math.max(0, Math.min(0.95, Math.min(0.8, b0) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2)), px, py);
       };
       // Slices bottom-to-top, 1px apart: only the front edge band of each
       // slice stays visible, so paint just that band per column.
@@ -480,7 +807,7 @@
       }
       if (!opt.noTop) {
         const rt = r1 * 90.5;
-        b.ell(cx, cyt, rt, rt * 0.5, (px, py, dx, dy) => (opt.top ? opt.top(px, py, dx, dy) : sh(R, 0.8 - 0.2 * dx - 0.15 * dy + bias, px, py)));
+        b.ell(cx, cyt, rt, rt * 0.5, (px, py, dx, dy) => (opt.top ? opt.top(px, py, dx, dy) : sh(R, opt.plain ? 0.8 - 0.2 * dx - 0.15 * dy + bias : Math.min(0.95, Math.min(0.84, 0.8 - 0.2 * dx - 0.15 * dy + bias) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2), px, py)));
       }
     };
     // Shaded sphere / ellipsoid at local point, radius r (tiles), squash sy.
@@ -492,7 +819,8 @@
         const nz = Math.sqrt(Math.max(0, 1 - d));
         const l = -0.55 * dx - 0.6 * dy + 0.58 * nz;
         const v = 0.5 + 0.5 * l + (opt.bias || 0);
-        return opt.tex ? opt.tex(px, py, v, dx, dy) : sh(R, Math.max(0, Math.min(1, v)), px, py);
+        if (opt.tex) return opt.tex(px, py, v, dx, dy);
+        return sh(R, opt.plain ? Math.max(0, Math.min(1, v)) : Math.max(0, Math.min(0.95, Math.min(0.84, v) + (matF(opt.mat || 'mottle', px >> 1, py >> 1, 0) - 1) * 2.2)), px, py);
       });
     };
     return I;
@@ -758,6 +1086,8 @@
     // finish
     paletteList, quantiser, quantColor, quantise, snapAlpha, pixeliseBuf, POST, kOf,
     pixelise, pixeliseMake, spec, specOf,
+    // material textures
+    tex: TEX,
   });
 
   // ------------------------------------------------- the classic skin

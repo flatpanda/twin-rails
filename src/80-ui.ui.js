@@ -517,6 +517,11 @@
     setTimeout(function () { el.classList.add('out'); }, (o.ms || 2600));
     setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, (o.ms || 2600) + 350);
   };
+  /** Take down the toast shown with {slot} (a progress note whose action failed), if it is up. */
+  UI.dropToast = function (slot) {
+    var kids = UI.layer.toasts.childNodes;
+    for (var k = kids.length - 1; k >= 0; k--) if (kids[k]._slot === slot) UI.layer.toasts.removeChild(kids[k]);
+  };
   /** Show a failed action result (its reason) to the player; returns r for chaining. */
   UI.toastResult = function (r) {
     if (r && !r.ok && r.err) UI.toast(r.err, { kind: 'error', params: r.params });

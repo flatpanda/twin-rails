@@ -64,10 +64,14 @@
   const front = (sd, nx, ny) => faceIdx(nx, ny, sd) > 0;
   const box = (I, x0, y0, z0, x1, y1, z1, c, o) => I.box(x0, y0, z0, x1, y1, z1, R(c), o);
   const cyl = (I, x, y, z0, z1, r, c, o) => I.cyl(x, y, z0, z1, r, R(c), o);
-  const cone = (I, x, y, z0, z1, r, c) => I.cyl(x, y, z0, z1, r, R(c), { r1: 0, noTop: true });
+  const cone = (I, x, y, z0, z1, r, c, o) => I.cyl(x, y, z0, z1, r, R(c), Object.assign({ r1: 0, noTop: true }, o));
   const ball = (I, x, y, z, r, c, o) => I.ball(x, y, z, r, R(c), o);
   /** a thick line between two local points (w device px) */
-  const seg = (I, a, b, w, c) => { const p = I.P(a[0], a[1], a[2]), q = I.P(b[0], b[1], b[2]); I.b.tline(p[0], p[1], q[0], q[1], w, typeof c === 'string' ? pkc(c) : c); };
+  // (with a speckle of a darker tone per L-px, as A's poles and beams have)
+  const seg = (I, a, b, w, c) => {
+    const p = I.P(a[0], a[1], a[2]), q = I.P(b[0], b[1], b[2]), k = typeof c === 'string' ? pkc(c) : c, kd = C.dk(k, 3);
+    I.b.tline(p[0], p[1], q[0], q[1], w, (x, y) => (hn(x >> 1, y >> 1, 9) < 0.2 ? kd : k));
+  };
   /** round cap from z up by h (stacked slices) */
   function dome(I, x, y, z, r, h, c) {
     const n = 8;
@@ -77,21 +81,42 @@
     }
   }
   /** translucent fill: the colour mixed over what is drawn (glass) */
+  // (with the glass material's diagonal glints)
   function glass(b, pts, rgb, a) {
     b.poly(pts, (x, y) => {
-      const o = b.get(x, y);
-      if (!o) return pk(rgb[0], rgb[1], rgb[2], 150);
+      const o = b.get(x, y), f = TX ? TX.matF('glass', x >> 1, y >> 1, 0) : 1, g = (v) => Math.min(255, v + (255 - v) * (f - 1));
+      if (!o) return pk(g(rgb[0]), g(rgb[1]), g(rgb[2]), f > 1 ? 190 : 150);
       const u = unpk(o);
-      return pk(u[0] + (rgb[0] - u[0]) * a, u[1] + (rgb[1] - u[1]) * a, u[2] + (rgb[2] - u[2]) * a, 255);
+      return pk(g(u[0] + (rgb[0] - u[0]) * a), g(u[1] + (rgb[1] - u[1]) * a), g(u[2] + (rgb[2] - u[2]) * a), 255);
     });
   }
-  /** a flat polygon in local coordinates, shaded by a ramp step */
-  const ip = (I, pts, c, i) => ipoly(I, pts, R(c)[i == null ? 5 : i]);
+  /**
+   * a flat polygon in local coordinates, shaded by a ramp step with the
+   * texture of material mat (default A's soft mottle; 'plain': none). Rows of a
+   * sloped material follow the polygon's first level edge.
+   */
+  const TX = C.tex;
+  function ip(I, pts, c, i, mat) {
+    i = i == null ? 5 : i;
+    if (mat === 'plain' || !TX) { ipoly(I, pts, R(c)[i]); return; }
+    mat = mat || 'mottle';
+    let sl = 0;
+    if (TX.SLOPED[mat]) {
+      for (let k = 0; k < pts.length; k++) {
+        const p = pts[k], q = pts[(k + 1) % pts.length];
+        if (Math.abs(p[2] - q[2]) > 1e-6 || (p[0] === q[0] && p[1] === q[1])) continue;
+        const a = I.P(p[0], p[1], p[2]), z = I.P(q[0], q[1], q[2]);
+        sl = TX.slopeOf(z[0] - a[0], z[1] - a[1]);
+        break;
+      }
+    }
+    ipoly(I, pts, TX.bufTex(R(c), i, mat, sl));
+  }
   /** a flag of colour col on a pole at (x, y) from z0 to z1, flying towards +x of the view */
   function flag(I, sd, x, y, z1, w, h, col, mark) {
     seg(I, [x, y, 0], [x, y, z1 + 0.6], 3, IRON);
     const d = rotN(1, 0, (4 - sd) & 3), fx = d[0] * w, fy = d[1] * w;
-    ip(I, [[x, y, z1], [x + fx, y + fy, z1 - 0.3], [x + fx * 1.05, y + fy * 1.05, z1 - h - 0.2], [x, y, z1 - h]], col, 5);
+    ip(I, [[x, y, z1], [x + fx, y + fy, z1 - 0.3], [x + fx * 1.05, y + fy * 1.05, z1 - h - 0.2], [x, y, z1 - h]], col, 5, 'canvas');
     if (mark) { const c = I.P(x + fx * 0.5, y + fy * 0.5, z1 - h / 2 - 0.15); I.b.ell(c[0], c[1], 4, 4, pkc(mark)); }
     ball(I, x, y, z1 + 0.7, 0.04, BRASS);
   }
@@ -115,7 +140,8 @@
     const fa = flatArt(id), hz = opt.hz || fa.hz, r = opt.r || fa.r;
     const bx = opt.w ? bigBox(opt.w, opt.d, hz) : null, ax = bx ? bx[2] : SAX, ay = bx ? bx[3] : SAY;
     if (bx) opt.box = bx;
-    obj(id, (col, drained) => ({ draw(b, sd, fr) { paint(Iso(b, ax, ay, sd), b, sd, fr, col || opt.col, drained); } }), r, hz, opt);
+    // (then A's speckle on whatever is still a plain block: G.classic.tex.speckle)
+    obj(id, (col, drained) => ({ draw(b, sd, fr) { paint(Iso(b, ax, ay, sd), b, sd, fr, col || opt.col, drained); if (TX) TX.speckle(b, 17); } }), r, hz, opt);
     CS[id].classic.theme = true;
   }
 
@@ -184,7 +210,7 @@
   piece('landmark.glasshouse', (I, b, sd, fr, col) => {
     const trim = col || TEAL, HX = 1.9, HY = 1.35, WZ = 8, RZ = 9, Z0 = 0.6, GL = [190, 226, 238];
     box(I, -2, -1.5, 0, 2, 1.5, Z0, '#c9c6bd');
-    ip(I, [[-HX, -HY, Z0 + 0.02], [HX, -HY, Z0 + 0.02], [HX, HY, Z0 + 0.02], [-HX, HY, Z0 + 0.02]], '#4f8a5a', 4);
+    ip(I, [[-HX, -HY, Z0 + 0.02], [HX, -HY, Z0 + 0.02], [HX, HY, Z0 + 0.02], [-HX, HY, Z0 + 0.02]], '#4f8a5a', 4, 'grass');
     // a section of the vault: the walls and the arch across y, at x
     const arc = (x) => { const o = []; for (let i = 0; i <= 12; i++) { const a = i / 12 * Math.PI; o.push([x, Math.cos(a) * HY, Z0 + WZ + Math.sin(a) * RZ]); } return o; };
     const end = (x) => [[x, HY, Z0]].concat(arc(x), [[x, -HY, Z0]]);
@@ -296,7 +322,7 @@
 
   piece('bed.sunflower', (I, b, sd, fr) => {
     box(I, -0.44, -0.44, 0, 0.44, 0.44, 0.5, STONE);
-    ip(I, [[-0.38, -0.38, 0.52], [0.38, -0.38, 0.52], [0.38, 0.38, 0.52], [-0.38, 0.38, 0.52]], '#6c4c32', 3);
+    ip(I, [[-0.38, -0.38, 0.52], [0.38, -0.38, 0.52], [0.38, 0.38, 0.52], [-0.38, 0.38, 0.52]], '#6c4c32', 3, 'gravel');
     const rnd = rng(7), Sk = R('#4a7a2a'), Y = R('#f6c82c'), Br = R('#6a4220');
     const pl = [];
     for (let i = 0; i < 9; i++) { const x = ((i % 3) - 1) * 0.26 + (rnd() - 0.5) * 0.06, y = (Math.floor(i / 3) - 1) * 0.26 + (rnd() - 0.5) * 0.06; pl.push([x, y]); }
@@ -380,7 +406,8 @@
   }, { sym: true });
 
   // ================================================================ gear (steamworks)
-  const rivets = (base) => (x, y, t, v) => sh(R(base), c01(v + (((y >> 1) % 9 === 0 && ((x >> 1) & 1)) ? 0.22 : 0)), x, y);
+  // (the shade with the metal's grain, kept below the ramp's top step)
+  const rivets = (base) => (x, y, t, v) => sh(R(base), c01(Math.min(0.8, v) + (((y >> 1) % 9 === 0 && ((x >> 1) & 1)) ? 0.15 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y);
   piece('gear.cogs', (I, b) => {
     const cog = (z, r, c) => {
       cyl(I, 0, 0, z, z + 0.8, r, c, { top: (x, y, dx, dy) => { const a = Math.atan2(dy, dx); return sh(R(c), c01(0.7 - 0.2 * dx + (Math.cos(a * 10) > 0.3 ? 0.08 : -0.12) + (dx * dx + dy * dy < 0.12 ? -0.35 : 0)), x, y); } });
@@ -437,7 +464,7 @@
     }]);
     const tower = [0, 0, () => {
       const Wl = '#8a5a44';
-      box(I, -0.55, -0.55, 2, 0.55, 0.55, 15, Wl, { tex: (x, y, f) => sh(R(Wl), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + (((y >> 2) & 1) && ((x >> 3) + ((y >> 3) & 1)) & 1 ? -0.06 : 0)), x, y) });
+      box(I, -0.55, -0.55, 2, 0.55, 0.55, 15, Wl, { mat: 'brick' });
       box(I, -0.62, -0.62, 15, 0.62, 0.62, 15.8, BRASS);
       for (const [nx, ny] of [[1, 0], [0, 1]]) if (front(sd, nx, ny)) {
         const c = I.P(nx * 0.56, ny * 0.56, 12.2), w = I.P(nx * 0.56, ny * 0.56, 6.5);
@@ -447,8 +474,8 @@
         for (let k = 0; k < 6; k++) { const a = k / 6 * TAU; b.line(w[0], w[1], w[0] + Math.cos(a) * 6, w[1] + Math.sin(a) * 7, R(BRASS)[5]); }
       }
       const z = 15.8, r = 0.6;
-      ip(I, [[-r, r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 5);
-      ip(I, [[r, -r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 3);
+      ip(I, [[-r, r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 5, 'shingle');
+      ip(I, [[r, -r, z], [r, r, z], [0, 0, z + 4.4]], '#2f8a7a', 3, 'shingle');
       seg(I, [0, 0, z + 4.4], [0, 0, z + 5.6], 2, BRASS); ball(I, 0, 0, z + 5.8, 0.05, BRASS);
     }];
     zs(sd, cogs.concat([tower, [-0.85, -0.85, () => { cyl(I, -0.85, -0.85, 2, 8, 0.1, '#6a3a2a'); cyl(I, -0.85, -0.85, 8, 8.4, 0.14, IRON); }]]));
@@ -541,7 +568,7 @@
       b.ell(c[0], c[1] - 2, 98, 66, (x, y, dx, dy, d) => {
         if (dy > 0.05) return 0;
         const sx = Math.round(dx * 3.6), sy = Math.round(dy * 3.4), spot = Math.hypot(dx * 3.6 - sx, dy * 3.4 - sy) < 0.28 && (sx + sy) % 2 === 0;
-        return sh(spot ? Wh : Rd, c01(0.55 + 0.4 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (spot ? 0.1 : 0)), x, y);
+        return sh(spot ? Wh : Rd, c01(Math.min(0.84, 0.55 + 0.4 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (spot ? 0.1 : 0)) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y);
       });
     }]]);
   }, { w: 2, d: 2, off: 0 });
@@ -589,7 +616,8 @@
   piece('star.dome', (I, b) => {
     cyl(I, 0, 0, 0, 1.4, 0.42, '#c8ccd4');
     const c = I.P(0, 0, 1.4);
-    b.ell(c[0], c[1] - 2, 38, 36, (x, y, dx, dy, d) => (dy > 0.04 ? 0 : sh(R('#8ad0f0'), c01(0.5 + 0.45 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (Math.abs(dx) < 0.06 || Math.abs(dy + 0.5) < 0.04 ? 0.25 : 0)), x, y)));
+    // (glazing: the frame's ribs, and the glass's diagonal glints)
+    b.ell(c[0], c[1] - 2, 38, 36, (x, y, dx, dy, d) => (dy > 0.04 ? 0 : sh(R('#8ad0f0'), c01(0.5 + 0.45 * (-0.5 * dx - 0.6 * dy + 0.5 * Math.sqrt(1 - d)) + (Math.abs(dx) < 0.06 || Math.abs(dy + 0.5) < 0.04 || Math.abs(dx - 0.5) < 0.04 || Math.abs(dx + 0.5) < 0.04 ? 0.25 : 0) + (TX.matF('glass', x >> 1, y >> 1, 0) - 1) * 1.6), x, y)));
     seg(I, [0, 0, 5.6], [0, 0, 7.2], 2, IRON); ball(I, 0, 0, 7.3, 0.04, '#ff5040');
   }, { sym: true });
   piece('star.beacon', (I, b, sd, fr) => {
@@ -603,13 +631,16 @@
     cyl(I, 0, 0, 0, 1.6, 0.55, '#c8ccd4');
     cyl(I, 0, 0, 1.6, 6, 0.14, '#8a8e98');
     const c = I.P(0, 0, 9), d = rotN(1, 1, (4 - sd) & 3), sx = (d[0] - d[1]) > 0 ? 1 : -1;
-    b.ell(c[0], c[1], 78, 56, (x, y, dx, dy, dd) => sh(R('#e6e8ee'), c01(0.45 + 0.4 * dx * sx - 0.2 * dy + (dd > 0.85 ? 0.25 : 0)), x, y));
+    // (sheet panels: radial seams and rings, and A's mottle)
+    b.ell(c[0], c[1], 78, 56, (x, y, dx, dy, dd) => sh(R('#e6e8ee'), c01(0.45 + 0.4 * dx * sx - 0.2 * dy + (dd > 0.85 ? 0.25 : 0) +
+      (dd < 0.85 && (Math.cos(Math.atan2(dy, dx) * 12) > 0.93 || Math.abs(Math.sqrt(dd) - 0.55) < 0.025) ? -0.16 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y));
     b.tline(c[0] - 40 * sx, c[1] + 30, c[0] + 10 * sx, c[1] - 30, 3, R(IRON)[4]);
     b.tline(c[0] + 40 * sx, c[1] + 30, c[0] + 10 * sx, c[1] - 30, 3, R(IRON)[4]);
     b.ell(c[0] + 10 * sx, c[1] - 32, 5, 5, R('#d8402a')[5]);
   }, { w: 2, d: 2, off: 0 });
   piece('star.rocket', (I, b, sd) => {
-    cyl(I, 0, 0, 0, 0.6, 1.36, '#9a9ea8');
+    // (the pad and the nose keep A's clean dithered ramp, the pad with a stone speckle)
+    cyl(I, 0, 0, 0, 0.6, 1.36, '#9a9ea8', { plain: true });
     const gx = 0.95, gy = -0.6, gantry = [gx, gy, () => {
       for (const [ox, oy] of [[-0.18, -0.18], [0.18, -0.18], [0.18, 0.18], [-0.18, 0.18]]) seg(I, [gx + ox, gy + oy, 0.6], [gx + ox, gy + oy, 17], 3, R('#c8302a')[4]);
       for (let z = 0.6; z < 17; z += 2) { seg(I, [gx - 0.18, gy + 0.18, z], [gx + 0.18, gy + 0.18, z + 2], 2, R('#c8302a')[5]); seg(I, [gx + 0.18, gy - 0.18, z], [gx + 0.18, gy + 0.18, z + 2], 2, R('#c8302a')[3]); }
@@ -620,7 +651,7 @@
       const fins = [[1, 0], [0, 1], [-1, 0], [0, -1]];
       zs(sd, fins.filter((f) => !front(sd, f[0], f[1])).map((f) => [f[0], f[1], () => ip(I, [[f[0] * 0.25, f[1] * 0.25, 1], [f[0] * 0.65, f[1] * 0.65, 0.8], [f[0] * 0.25, f[1] * 0.25, 4.5]], '#d8302a', 3)]));
       cyl(I, 0, 0, 0.8, 15, 0.3, WHITE, { tex: (x, y, t, v) => sh(R(y < I.P(0, 0, 9)[1] && y > I.P(0, 0, 10.5)[1] ? '#3a6ae0' : WHITE), c01(v), x, y) });
-      cone(I, 0, 0, 15, 21, 0.3, '#d8302a');
+      cone(I, 0, 0, 15, 21, 0.3, '#d8302a', { plain: true });
       zs(sd, fins.filter((f) => front(sd, f[0], f[1])).map((f) => [f[0], f[1], () => ip(I, [[f[0] * 0.25, f[1] * 0.25, 1], [f[0] * 0.65, f[1] * 0.65, 0.8], [f[0] * 0.25, f[1] * 0.25, 4.5]], '#d8302a', 5)]));
     }];
     zs(sd, [gantry, rocket]);
@@ -642,7 +673,7 @@
     zs(sd, legs.filter((l) => !front(sd, l[0], l[1]) || !front(sd, l[1], l[0])));
     for (const z of [3, 6.5]) { seg(I, [-0.6, 0.6, z - 2], [0.6, 0.6, z], 3, R(WOOD_D)[4]); seg(I, [0.6, -0.6, z - 2], [0.6, 0.6, z], 3, R(WOOD_D)[3]); }
     zs(sd, legs.filter((l) => front(sd, l[0], l[1]) && front(sd, l[1], l[0])));
-    box(I, -0.6, -0.6, 10, 0.6, 0.6, 10.6, WOOD);
+    box(I, -0.6, -0.6, 10, 0.6, 0.6, 10.6, WOOD, { mat: 'plank' });
     seg(I, [0, 0, 10.6], [0, 0, 18], 5, R(WOOD_D)[4]);
     cyl(I, 0, 0, 15, 16.2, 0.25, WOOD, { r1: 0.3 });
     flag(I, sd, 0, 0, 20, 0.3, 1.6, '#23262e', '#f4f0e6');
@@ -657,10 +688,10 @@
   }, { off: 0, frames: 6 });
   piece('spooky.crypt', (I, b, sd) => {
     const S = '#8a8a92';
-    box(I, -0.8, -0.65, 0, 0.8, 0.65, 6, S, { tex: (x, y, f) => sh(R(S), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + ((y >> 3) % 2 && (x >> 4) % 2 ? -0.05 : 0) + (hn(x >> 1, y >> 1, 4) < 0.06 ? -0.2 : 0)), x, y) });
-    ip(I, [[-0.85, 0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 5);
-    ip(I, [[0.85, -0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9]], S, 3);
-    ip(I, [[-0.85, -0.7, 6], [0.85, -0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 4);
+    box(I, -0.8, -0.65, 0, 0.8, 0.65, 6, S, { tex: (x, y, f) => sh(R(S), c01((f === 't' ? 0.7 : f === 'l' ? 0.5 : 0.3) + ((y >> 3) % 2 && (x >> 4) % 2 ? -0.05 : 0) + (hn(x >> 1, y >> 1, 4) < 0.06 ? -0.2 : 0) + (TX.matF('mottle', x >> 1, y >> 1, 0) - 1) * 2.2), x, y) });
+    ip(I, [[-0.85, 0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 5, 'shingle');
+    ip(I, [[0.85, -0.7, 6], [0.85, 0.7, 6], [0.85, 0, 9]], S, 3, 'brick');
+    ip(I, [[-0.85, -0.7, 6], [0.85, -0.7, 6], [0.85, 0, 9], [-0.85, 0, 9]], '#5a5a64', 4, 'shingle');
     if (front(sd, 1, 0)) { const c = I.P(0.8, 0, 0); b.ell(c[0], c[1] - 18, 10, 20, (x, y, dx, dy) => (dy > 0.9 ? 0 : pkc('#1a1418'))); }
     else if (front(sd, -1, 0)) { const c = I.P(-0.8, 0, 6); b.rect(c[0] - 2, c[1] - 30, 4, 12, R(S)[6]); }
     const t = I.P(0.6, 0, 9); b.rect(t[0] - 1, t[1] - 14, 3, 14, R(S)[6]); b.rect(t[0] - 5, t[1] - 10, 11, 3, R(S)[6]);
@@ -705,27 +736,29 @@
       const hh = o.flat ? spring : spring + rise * Math.sin(Math.PI * (sm - p) / (1 - 2 * p));
       items.push([sm, () => prism(s0, s1, 0, t, hh, hh + (o.band || 0.6), i === (n >> 1) && o.key ? Kc : (o.bandCol || C))]);
     }
+    W.mat = o.mat || null;
     for (const [, fn] of items.sort((a, b) => (WK_fwd() ? a[0] - b[0] : b[0] - a[0]))) fn();
+    W.mat = null;
     if (o.deco) o.deco(H, t, spring, rise);
   }
   const WK_fwd = () => K.WK.fwd;
   const front_d = () => (K.WK.out ? -0.03 : K.WK.t + 0.03);
-  STYLES.archHedge = (W) => arch(W, { pier: 0.16, band: 0.9, deco: (H) => { for (let i = 0; i < 7; i++) dot(0.15 + i * 0.12, front_d(), H * 0.62 + Math.sin(i / 6 * Math.PI) * H * 0.3, 0.9, U.shade(W.def.color, 1.35)); } });
-  STYLES.archBrick = (W) => arch(W, { key: true, capCol: U.shade(W.def.trim, 0.95), deco: (H, t) => { const segs = []; for (let h = 0.4; h < H * 0.6; h += 0.4) segs.push(0, h, 0.13, h, 0.87, h, 1, h); lines(segs, front_d(), U.shade(W.def.color, sideF() * 0.8), 0.5); } });
-  STYLES.archGear = (W) => arch(W, { pier: 0.1, band: 0.45, bandCol: W.def.color, deco: (H, t, sp, rise) => {
+  STYLES.archHedge = (W) => arch(W, { mat: 'leaf', pier: 0.16, band: 0.9, deco: (H) => { for (let i = 0; i < 7; i++) dot(0.15 + i * 0.12, front_d(), H * 0.62 + Math.sin(i / 6 * Math.PI) * H * 0.3, 0.9, U.shade(W.def.color, 1.35)); } });
+  STYLES.archBrick = (W) => arch(W, { mat: 'brick', key: true, capCol: U.shade(W.def.trim, 0.95), deco: (H, t) => { const segs = []; for (let h = 0.4; h < H * 0.6; h += 0.4) segs.push(0, h, 0.13, h, 0.87, h, 1, h); lines(segs, front_d(), U.shade(W.def.color, sideF() * 0.8), 0.5); } });
+  STYLES.archGear = (W) => arch(W, { mat: 'metal', pier: 0.1, band: 0.45, bandCol: W.def.color, deco: (H, t, sp, rise) => {
     for (const s of [0.05, 0.95]) for (let h = 0.6; h < H - 0.6; h += 0.9) dot(s, front_d(), h, 0.9, W.def.trim);
     const d = front_d(); dot(0.5, d, sp + rise + 0.9, 3, U.shade(W.def.trim, 0.8)); dot(0.5, d, sp + rise + 0.9, 1.6, W.def.trim); dot(0.5, d, sp + rise + 0.9, 0.6, '#2a2c32');
   } });
-  STYLES.archReef = (W) => arch(W, { pier: 0.15, band: 0.7, deco: (H, t, sp, rise) => { const d = front_d(); for (let i = 0; i < 9; i++) dot(0.1 + i * 0.1, d, sp + rise * Math.sin(Math.PI * i / 8) + 0.9 + (i & 1) * 0.3, 1.1, i % 3 ? W.def.trim : '#f6d2c8'); } });
+  STYLES.archReef = (W) => arch(W, { mat: 'speck', pier: 0.15, band: 0.7, deco: (H, t, sp, rise) => { const d = front_d(); for (let i = 0; i < 9; i++) dot(0.1 + i * 0.1, d, sp + rise * Math.sin(Math.PI * i / 8) + 0.9 + (i & 1) * 0.3, 1.1, i % 3 ? W.def.trim : '#f6d2c8'); } });
   STYLES.archStory = (W) => arch(W, { pier: 0.12, band: 0.5, bandCol: W.def.trim, deco: (H, t, sp, rise) => { const d = front_d(); const cs = ['#f6e05a', '#ffffff', '#8ac2e8']; for (let i = 0; i < 11; i++) dot(0.12 + i * 0.076, d, sp + rise * Math.sin(Math.PI * i / 10) + 0.55, 1, cs[i % 3]); } });
-  STYLES.archStar = (W) => arch(W, { pier: 0.11, band: 0.5, deco: (H, t, sp, rise) => { const d = front_d(); for (const s of [0.055, 0.945]) { const segs = [s, 0.4, s, H - rise * 0.4 - 0.3]; lines(segs, d, W.def.trim, 1.2); } dot(0.5, d, sp + rise + 0.9, 1.4, '#ff5040'); } });
+  STYLES.archStar = (W) => arch(W, { mat: 'metal', pier: 0.11, band: 0.5, deco: (H, t, sp, rise) => { const d = front_d(); for (const s of [0.055, 0.945]) { const segs = [s, 0.4, s, H - rise * 0.4 - 0.3]; lines(segs, d, W.def.trim, 1.2); } dot(0.5, d, sp + rise + 0.9, 1.4, '#ff5040'); } });
   STYLES.archSpooky = (W) => arch(W, { pier: 0.08, band: 0.35, deco: (H, t, sp, rise) => {
     const d = front_d(), segs = [];
     for (let i = 1; i < 12; i++) { const s = 0.08 + i * 0.84 / 12, top = sp + rise * Math.sin(Math.PI * (s - 0.08) / 0.84); segs.push(s, 0, s, top); }
     lines(segs, d, W.def.color, 0.7);
     for (const s of [0.04, 0.96]) dot(s, d, H - rise * 0.4 + 0.3, 1.4, '#9a5ad8');
   } });
-  STYLES.archJungle = (W) => arch(W, { flat: true, pier: 0.16, band: 0.7, key: true, deco: (H) => { const d = front_d(); for (let i = 0; i < 12; i++) dot(0.08 + i * 0.08, d, H - 0.5 - Math.abs(Math.sin(i * 1.7)) * 1.6, 0.8, i & 1 ? '#3f7a32' : '#5a9a3a'); } });
+  STYLES.archJungle = (W) => arch(W, { mat: 'brick', flat: true, pier: 0.16, band: 0.7, key: true, deco: (H) => { const d = front_d(); for (let i = 0; i < 12; i++) dot(0.08 + i * 0.08, d, H - 0.5 - Math.abs(Math.sin(i * 1.7)) * 1.6, 0.8, i & 1 ? '#3f7a32' : '#5a9a3a'); } });
   // low fences of B's sets
   STYLES.pipes = (W) => {   // iron posts, two brass-jointed pipes
     const H = W.VH, t = W.t, C = W.def.color, Kc = W.def.trim;
@@ -734,7 +767,9 @@
   };
   STYLES.planter = (W) => {   // a low trough of the piece's colour, flowers along the top
     const H = W.VH, t = W.t, C = W.def.color;
+    W.mat = 'plank'; W.topMat = 'gravel';
     prism(0, 1, 0, t, 0, H * 0.55, C, 1, U.shade('#6c4c32', 1));
+    W.mat = W.topMat = null;
     if (!W.lod) return;
     const cs = ['#e8342c', '#f4f4f4', '#f6d02c', '#a050d8'];
     for (let i = 0; i < 9; i++) { dot((i + 0.5) / 9, t * 0.5, H * 0.55 + 0.4 + (i & 1) * 0.25, 1.6, '#3f8a2e'); dot((i + 0.5) / 9, t * 0.5, H * 0.55 + 0.7 + (i & 1) * 0.25, 0.9, cs[i % 4]); }

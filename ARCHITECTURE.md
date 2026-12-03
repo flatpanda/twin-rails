@@ -892,7 +892,9 @@ G.save.hasSlot(name)  deleteSlot(name)  latestSlot()
 G.save.autosave        // true in the browser: slot 'auto' every month
 G.save.suspended       // true while the title screen is up: nothing can be written
 G.save.background      // true in the browser: autosaves are compressed in slices
-G.save.pump(ms) -> busy   G.save.flush()     // work on / finish a pending background autosave
+G.save.pump(ms) -> busy   G.save.flush()     // work on / finish a pending background save
+G.save.toSlotSoon(name, opts, done(r)) -> {ok, err, pending}   // a manual save, compressed in slices
+G.save.pending() -> slot | null      G.save.slotText(name) -> JSON text | null   // fromSlot's first half
 G.save.registerMigration(fromVersion, fn(state))
 ```
 
@@ -909,7 +911,13 @@ Compressing a big park takes tens of milliseconds, so in the browser
 milliseconds per frame (`G.save.pump`); the slot appears, and `saved` is
 emitted, a few frames later. Every slot function (`slots`, `fromSlot`,
 `toSlot`, ...) finishes a pending autosave first, as does closing the page.
-Manual saves (`toSlot`) are synchronous.
+`toSlot` is synchronous. The menu's save and Ctrl+S use `toSlotSoon`: the
+same snapshot at once and compression in slices (`G.save.fastMs`, 10 ms, a
+frame), "Saving" until `done(r)` reports the slot written (on a machine five
+times slower than the dev machine a big park's synchronous save was a
+frame of up to 570 ms). Loading from the menu (`G.ui.loadSoon(slot, done)`)
+reads and uncompresses the slot (`slotText`) in one task and installs it
+(`load`) in the next, after a frame. Headless, both are synchronous.
 
 Document shape: `{ format: 'skyrail-park-save', version, app, meta, ui, state }`.
 Slots hold `'Z1:' + G.lz.packJson(json)` under `skyrail.save.<slot>`.
@@ -1277,14 +1285,25 @@ drag, the keys, the minimap, `G.ui.goTo`), Escape and a new game end it
 too; it emits `viewFollow` (view, true | false). The tracked rides use it
 for "Follow train" (`docs/api-track.md` section 5).
 
-Per frame, boot (`99-boot.ui.js`) runs: `G.sim.advance(dt, 12)` (sim ticks
-within a 12 ms budget), `G.save.pump(3)` (a slice of a pending autosave),
+Per frame, boot (`99-boot.ui.js`) runs: `G.sim.advance(dt, budget, cap)` (sim
+ticks within a budget of `G.frameLoop`), `G.save.pump(3)` (a slice of a pending autosave),
 `G.input.update(dt)` (camera keys, coalesced hover), `G.ui.frame(t)`
 (bindings every 250 ms, or on the next frame after `G.ui.invalidate()`; an
 action, a tool change and a window opening or closing invalidate by
-themselves), `G.render.frame()`. Nothing runs while the page is hidden, and
-coming back does not jump; leaving the page writes the autosave slot. A
-renderer that throws is retried once a second.
+themselves), `G.render.lowDetail.update` (8.13), `G.render.frame()`.
+Nothing runs while the page is hidden, and coming back does not jump;
+leaving the page writes the autosave slot. A renderer that throws is
+retried once a second.
+
+The frame loop (`G.frameLoop`, for slow machines): a gap between frames
+counts as `dtMax` (250 ms) at most, and the sim may owe the ticks of such a
+gap, so a machine whose frames take 100 to 250 ms keeps game time at 1x.
+The sim gets `simMs` (12 ms) a frame, and `simMaxMs` (40 ms) after a frame
+that had to let ticks go (`G.sim.ticksDropped`). At 4x and 8x the sim comes
+first: while it is behind, only one frame in `gapMs` (150 ms) draws the
+picture; the frames between run the sim, the input and the UI and leave
+the picture as it is (`G.frameLoop.skipped` counts them). On a machine that
+keeps up, every frame is drawn as before.
 
 Animation clocks for drawers and providers: `G.render.simTime` (sim ticks as a
 float; stands still while paused, so use it for ride and guest animation
@@ -1369,12 +1388,128 @@ Rules:
 - `G.classic` also holds A's pixel toolkit (ramps, palette, noise, `Buf`,
   outline / EPX / snapOutline, `Iso`) and `G.classic.spec({img, ax, ay,
   scale})`, which turns an A sprite into a sprite spec.
+- Material textures (`G.classic.tex`, 74): no classic surface is a plain
+  block of colour. A material (grain, canvas, speck, gravel, grass,
+  leaf, plank, deck, vgrain, shingle, brick, metal, paving, glass; the
+  shade dithers shade1, shade2 and lit1; mottle for Buf art) is a
+  brightness factor per texel on a 32 x 16 tile. Canvas art lays it as
+  an overlay pattern filled over a face just filled (`overlay(mat,
+  slope, s)`, device-aligned texels; `overlays(s).get(mat, slope)`
+  without a key string). The patterns do not depend on the colour (a
+  few dozen in a park, made once): the static layers lay them into the
+  cached sprites (ride base/front, stalls, huts, the gate, walls,
+  stations); the per-frame layer (a moving ride part, a static part
+  drawn again over one) lays the same overlay after its plain fill at
+  lod 2 only (zoom >= 1; below that it is plain) and on faces of 2000
+  device px or more. A turning canopy (carousel, teacups, swing chairs)
+  is a picture per step of its turn (`canopy()`, 77: 12 steps cover
+  every angle, 12 MB at most). No pattern is made per frame. Buf art
+  takes `bufTex(R, i, mat, slope)` (ramp steps moved per L-px); `Iso` boxes, cylinders and balls take
+  A's soft mottle by default (`opt.mat` another, `opt.plain`: A's
+  dithered ramp alone), and the theme pieces end with
+  `speckle(b)` (stone speckle on greys, a sparse dither on paint) on
+  5 x 5 L-px blocks that are still one colour. The ride context picks a
+  face's material from `o.mat`, then `G.mat`, then the base colour
+  (`MATOF`), else grain; roofs, hulls and windows name theirs, planks on
+  a level face lie as a deck, narrow timber uprights take vgrain, and
+  every canvas cone and valance gets seams, a dithered shade ramp per
+  panel, a lit hem and the canopy's shadow under its rim. Drums (`cyl`)
+  fill a stepped ramp of hard bands under their material.
+  `tools/classic-flatfill.mjs` measures what is left flat (neighbours
+  within FLF_TOL of sum |dRGB| count as one colour, so a faint dither
+  or a smooth gradient still reads as flat).
 
 Checks: `test/skins.test.mjs`, `test/skins-classic.test.mjs` (every
 catalogue id resolves), `tools/skin-shots.mjs` (`SKS_SKIN=classic`; fails
 on missing-art magenta), `tools/skin-switch.mjs`, `tools/ui-classic-core.mjs`, and per classic file
 `test/classic-{terrain,peeps,scenery,track}.test.mjs`,
 `test/skins-classic-rides.test.mjs` and `tools/ui-classic-*.mjs`.
+
+### 8.13 Slow machines: entity groups, strip culling, low detail
+
+Measured against a machine five times slower than the dev machine
+(`docs/perf-lowend.md`), three mechanisms of the renderer cut what a frame
+costs; the first two leave the picture as it was.
+
+* **Entity groups.** `view.beginGroup()` ... `view.endGroup()` round the
+  adds of one thing (a person's legs, torso, head, item): if they are all
+  sprites sorted at one position they go in as ONE entity whose sprite is
+  their composite (`G.sprites.compose(parts, dx, dy, k)`: the parts at the
+  device pixels their own blits would hit, in the order they would be
+  drawn, on atlas pages of its own), made once and kept per scale
+  (`G.render.groupMB`, 48 MB; `G.render.groupNewMax` new ones a frame);
+  until it has pixels, or when the parts would not be drawn as a block,
+  they go in one by one. `G.render.groupedAdd(add)` wraps a person kit's
+  `add` so that every person who holds still is a group (walkers are not:
+  their composites were made far more often than used). `G.render.groups
+  = false` turns it off; `G.render.groupStats()`.
+* **Strip culling.** A ride's moving parts are drawn once per column strip
+  of its footprint, clipped to it; their pen (`pen.cull`, `pen.xa`,
+  `pen.xb`, 8.5) leaves out box, poly, line, path, disc and ball shapes
+  that lie wholly outside the strip.
+* **Low detail** (`G.render.lowDetail`, option "Crowd detail": `detail` =
+  `'auto'` | `'full'` | `'low'`): people drawn as one small figure each (the
+  zoom 0.5 picture of the flat kit) at every zoom and in both art skins.
+  `'auto'` turns it on only while frames are slow (the average frame
+  interval over `slowMs`, 36 ms, and the renderer over `renderMs`, 15 ms a
+  frame, for `armMs`, 2 s) and off again, at the earliest `holdMs` (10 s)
+  later, once for `armMs` either frames come faster than `fastMs` (24 ms) or
+  the full picture would be cheap again: the renderer's cost times `ratio`
+  (full over simple, measured `armMs` after it went on) under `offMs`
+  (11 ms), or the interval plus the crowd's share under `slowMs` - 8. The
+  off test reads the renderer's own cost, so a display or browser that paces
+  frames at 30 Hz does not keep it on. A machine that draws 30 frames a
+  second never sees it. Event `lowDetail` (on).
+* **Frame loop at 4x / 8x** (`G.frameLoop`): while the sim is behind, a
+  picture once `drawShare` (4) times the renderer's cost has passed since
+  the last one (at most `gapMs`, 150 ms): the picture gets about a quarter
+  of the time on any machine.
+* **Picking** (`view.pick`): the candidates under the pointer are drawn
+  each into a pixel column of their own and read back 64 at a time (a read
+  costs about 0.2 ms however little it reads).
+* **Lazy sprite specs** (`G.sprites.makeMs`, 6 ms): inside a budgeted frame
+  `get()` runs makes for that long; past it, a sprite is cached lazy (no
+  spec, size 0) and made when a later frame has time.
+
+The classic skin's `stampBuf` (74-classic-core.ui.js) keeps a canvas of its
+own for a picture stamped a second time (coaster riders, every frame), so
+later stamps draw it instead of putting its pixels again.
+
+The classic skin's own levers (docs/perf-lowend.md section 11), each with
+a switch for comparisons:
+
+* **Ride layers** (`G.classic.rideLayer`, 77-classic-rides.ui.js): a
+  ride's moving parts are recorded once a frame (as before) and the record
+  is painted once into a canvas of the ride's own, on whole device pixels
+  with its origin on a multiple of 128 x 64 device px (the overlay
+  patterns keep their phase); every column strip draws its columns of that
+  canvas instead of replaying the record. The recorder keeps the box of
+  what it records; picks, ghosts, other canvases and records with text or
+  a transform of their own replay as before. The moving parts set their
+  own line caps and joins (butt, round), so a layer does not depend on the
+  drawer before its first strip. A layer not drawn for 300 frames gives
+  its canvas back, and the live layers' bytes are declared to the sprite
+  budget as `G.sprites.reserve('classic.rideLayers', bytes)`
+  (`G.classic.rideLayerStats()`: live canvases and bytes).
+* **Still rides** (`G.classic.rideStill`): the same pose (plus riders,
+  mode, colours, view, canopy pictures and, for five arts, a clock step)
+  reuses the last record; a record equal to the last keeps the painted
+  layer, which is painted again only when a rider's sprite had no pixels
+  (`G.rides.gfx.missed`). Drum ramps are kept gradient objects
+  (`cylRamp`).
+* **Support sprites** (`G.classic.supportSprites`, 77-classic-track.ui.js):
+  a piece tile's supports are a sprite per rotation and scale, made again
+  after a non-cosmetic `mapChanged` within two tiles. Each draw of a
+  sprite adds the posts it holds to `G.rides.trackUi.count`, as drawing
+  them did.
+* **Rider busts** (`G.classic.riderSprite`, 75-classic-peeps.ui.js): the
+  busts in classic cars are atlas sprites, not stamps.
+
+Checks: `tools/ui-perf.mjs` (browser), `tools/pixel-compare.mjs` (the
+picture against main's), `tools/perf-lowend.mjs` and `tools/perf-ab.mjs`
+(the cost).
+
+---
 
 ## 9. Input, tools, shortcuts (`73-input.ui.js`)
 
@@ -2081,6 +2216,7 @@ Events of the feature modules (their docs have the details):
 | `grassChanged` | `{x0, y0, x1, y1}` | grass (lawn lengths changed in that rectangle: after a tick's growth, a mow or `G.grass.set`) |
 | `rideCrash` | `ride, {casualties, guests}` | trains (a collision at speed, a shuttle train off the end of its track) |
 | `ridePhoto` | `ride, {piece, k, train, guests, x, y, z}` | trains (a train passes a photo point; once per train and pass, `docs/api-track.md` section 5) |
+| `lowDetail` | `on` | render (the automatic low detail went on or off, 8.13) |
 | `viewFollow` | `view, on` | render (the main view starts or stops following something: `view.followWith`, 8.11) |
 | `trackDesigns` | | the design library changed (saved, imported, renamed, deleted) |
 | `pathItemBroken` | `{x, y, z, item}` | paths (vandalism) |

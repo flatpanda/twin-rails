@@ -1204,6 +1204,7 @@
   const LTOP = lraw(0, 0, 1);
   const lightView = (u, v, z) => lraw(u, v, z) / LTOP;
   const U = { shade: (c, f) => X.shade(c, f) };
+  const TX = C.tex || null;
 
   // Adapted from Lift Hill Tycoon (MIT), src/17_scenery.js:44-48, 529-880
   // ---- walls: hash and the 3D painter
@@ -1231,11 +1232,20 @@
     if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y;
     if (first) WK.ctx.moveTo(x, y); else WK.ctx.lineTo(x, y);
   }
-  function fillPath(col, alpha, stroke) {
+  // A material over the path just filled (G.classic.tex; walls are cached
+  // sprites): mat, else the style's WK.mat, else grain; dx, dy: the face's
+  // level direction on screen (null: a top).
+  function texPath(mat, dx, dy) {
+    mat = mat || WK.mat || 'grain';
+    if (mat === 'none' || !TX || !WK.lod) return;
+    const pt = TX.overlay(mat, dx == null ? TX.slopeOf(bsx, bsy) : TX.slopeOf(dx, dy), WK.k);
+    if (pt) { WK.ctx.fillStyle = pt; WK.ctx.fill(); }
+  }
+  function fillPath(col, alpha, stroke, dx, dy, mat) {
     const ctx = WK.ctx;
     ctx.closePath();
     ctx.fillStyle = col;
-    if (alpha != null && alpha !== 1) { const a0 = ctx.globalAlpha; ctx.globalAlpha = a0 * alpha; ctx.fill(); ctx.globalAlpha = a0; } else ctx.fill();
+    if (alpha != null && alpha !== 1) { const a0 = ctx.globalAlpha; ctx.globalAlpha = a0 * alpha; ctx.fill(); if (dx !== undefined) texPath(mat, dx, dy); ctx.globalAlpha = a0; } else { ctx.fill(); if (dx !== undefined) texPath(mat, dx, dy); }
     if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(0.5, 0.5 * WK.R.zoom); ctx.stroke(); }
   }
   const sideF = () => (WK.out ? WK.fO : WK.fI);
@@ -1244,16 +1254,16 @@
     if (h1 <= h0 || s1 <= s0) return;
     const ctx = WK.ctx, dF = WK.out ? d0 : d1, sC = WK.fwd ? s1 : s0;
     ctx.beginPath(); mv(s0, dF, h0, 1); mv(s1, dF, h0); mv(s1, dF, h1); mv(s0, dF, h1);
-    fillPath(U.shade(col, sideF()), alpha);
+    fillPath(U.shade(col, sideF()), alpha, null, bsx, bsy);
     ctx.beginPath(); mv(sC, d0, h0, 1); mv(sC, d1, h0); mv(sC, d1, h1); mv(sC, d0, h1);
-    fillPath(U.shade(col, WK.fwd ? WK.fB : WK.fA), alpha);
+    fillPath(U.shade(col, WK.fwd ? WK.fB : WK.fA), alpha, null, bdx, bdy);
     ctx.beginPath(); mv(s0, d0, h1, 1); mv(s1, d0, h1); mv(s1, d1, h1); mv(s0, d1, h1);
-    fillPath(topCol || col, alpha);
+    fillPath(topCol || col, alpha, null, null, null, WK.topMat);
   }
   // Flat vertical sheet at depth d, lit from the visible side (lit=false: as given).
   function pane(s0, s1, d, h0, h1, col, alpha, lit) {
     WK.ctx.beginPath(); mv(s0, d, h0, 1); mv(s1, d, h0); mv(s1, d, h1); mv(s0, d, h1);
-    fillPath(lit === false ? col : U.shade(col, sideF()), alpha);
+    fillPath(lit === false ? col : U.shade(col, sideF()), alpha, null, bsx, bsy);
   }
   // Polygon on the sheet at depth d: flat list [s0,h0, s1,h1, ...].
   function vpoly(list, d, fill, stroke) {
@@ -1353,7 +1363,9 @@
     },
     hedge(W) {   // clipped hedge wall with leafy specks
       const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim;
+      W.mat = 'leaf';
       prism(0, 1, 0.01, t, 0, H, C, 1, U.shade(C, 1.12));
+      W.mat = null;
       if (!W.lod) return;
       const ctx = W.ctx, n = W.lod === 2 ? 34 : 14, dF = W.out ? 0.01 : t, z = Math.max(1, 1.3 * W.R.zoom);
       const dark = U.shade(K, sideF()), light = U.shade(C, 1.28 * sideF()), top = U.shade(C, 1.4);
@@ -1366,7 +1378,7 @@
     },
     brick(W) {   // red brick courses with a stone coping
       const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim, cap = H - 0.22;
-      prism(0, 1, 0, t, 0, cap, C);
+      W.mat = 'speck'; prism(0, 1, 0, t, 0, cap, C); W.mat = null;
       if (W.lod) {
         const dF = W.out ? 0 : t, segs = [], course = 0.3;
         let row = 0;
@@ -1422,7 +1434,7 @@
     glass(W) {   // glass screen in a light frame
       const H = W.VH, t = W.t, C = W.def.color, K = W.def.trim, dm = t * 0.5, bot = 0.18, top = H - 0.1;
       prism(0, 1, 0, t, 0, bot, K);
-      pane(0, 1, dm, bot, top, C, 0.4);
+      W.mat = 'glass'; pane(0, 1, dm, bot, top, C, 0.4); W.mat = null;
       if (W.lod) {
         const segs = [];
         for (const s0 of [0, 0.5]) {
@@ -1874,6 +1886,7 @@
     WK.fwd = face(1, 0) > 0;
     WK.fO = L(0, -1); WK.fI = L(0, 1); WK.fB = L(1, 0); WK.fA = L(-1, 0);
     WK.endA = WK.endB = true;
+    WK.k = k; WK.mat = WK.topMat = null;
     c.save();
     try { STYLES[d.style](WK); } finally { c.restore(); WK.R = WK.ctx = null; }
   }

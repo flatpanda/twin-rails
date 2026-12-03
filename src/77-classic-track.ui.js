@@ -45,6 +45,7 @@
   const G = globalThis.G, CL = G.classic;
   if (!CL || !G.skins) return;
   const X = G.gfx, I = G.iso, M = G.map, CC = G.C, DX = G.DX, DY = G.DY;
+  const TX = (CL && CL.tex) || null;
   const TM = CC.TILE_M, ZM = CC.ZU_M, ZT = ZM / TM;
   const HANG_UP = 3 * ZM;                 // a hanging coaster's rail over the riders (m), as 46-track.ui.js
   const FLUME_W = [0.72, -0.12, 0.5], CHAN_W = [1.15, -0.12, 0.5];       // trough walls: lateral place, foot, rim (m), as 46-track.ui.js
@@ -52,7 +53,15 @@
   const SF_L = 2, SF_R = 4, SF_A = 8, SF_B = 16;     // station flags (46-track.ui.js)
   // the support posts drawn since the page was opened, shared with the flat skin (G.rides.trackUi.count,
   // read by tools/ui-rides-visual.mjs): a post this file draws instead of 46-track.ui.js counts there too
-  const tally = (k) => { const c = G.rides.trackUi && G.rides.trackUi.count; if (c) c[k]++; };
+  // (TAL: while a support sprite is rasterised nothing is counted, while its bounds are measured the counts
+  // go to its cache entry too, and every later draw of the sprite counts them again)
+  const TAL = { mute: false, rec: null };
+  const tally = (k, n = 1) => {
+    if (TAL.mute) return;
+    const c = G.rides.trackUi && G.rides.trackUi.count;
+    if (c) c[k] += n;
+    if (TAL.rec) TAL.rec[k] = (TAL.rec[k] || 0) + n;
+  };
 
   // Adapted from Lift Hill Tycoon (MIT), src/15_track.js:461-535
   // ---------------------------------------------------------- primitives
@@ -74,14 +83,17 @@
     return T3;
   }
   // filled polygon (points [x, y, z]); n = view-space normal (null: unlit colour)
-  function gPoly(g, pts, col, n, bias, alpha) {
+  // (m: a material of G.classic.tex laid over the fill, sl its slope on screen)
+  function gPoly(g, pts, col, n, bias, alpha, m, sl) {
     const p = new Array(pts.length * 2);
     let d = 0;
     for (let k = 0; k < pts.length; k++) {
       const t = gp(pts[k][0], pts[k][1], pts[k][2]);
       p[2 * k] = t[0]; p[2 * k + 1] = t[1]; d += t[2];
     }
-    g.push({ d: d / pts.length + (bias || 0), f: n ? X.shade(col, litF(n[0], n[1], n[2])) : col, p, a: alpha || 1 });
+    const q = { d: d / pts.length + (bias || 0), f: n ? X.shade(col, litF(n[0], n[1], n[2])) : col, p, a: alpha || 1 };
+    if (m) { q.m = m; q.sl = sl || 0; }
+    g.push(q);
   }
   // stroked line (w = width in L-px)
   function gSeg(g, a, b, col, w, bias) {
@@ -133,6 +145,7 @@
         if (q.a !== 1) c.globalAlpha = q.a;
         c.fillStyle = q.f; c.fill();
         if (!q.hl && q.a === 1) { c.strokeStyle = q.f; c.lineWidth = 0.55 / k; c.stroke(); }   // seal seams between faces
+        if (q.m && TX) { const pt = TX.overlay(q.m, q.sl, k); if (pt) { c.fillStyle = pt; c.fill(); } }
         if (q.a !== 1) c.globalAlpha = 1;
       } else {
         c.strokeStyle = q.s; c.lineWidth = Math.max(min, q.w); c.stroke();
@@ -204,10 +217,11 @@
   const nU = (s) => [s.ux, s.uy, s.uz], nR = (s) => [s.rx, s.ry, s.rz];
   const line = (S, a, h) => S.map((s) => off(s, a, h));
   // quad strip between lateral offsets a0..a1 at height h along samples S
-  function strip(g, S, a0, a1, h, col, bias, alpha, alt) {
+  // (m: a material of G.classic.tex laid over it)
+  function strip(g, S, a0, a1, h, col, bias, alpha, alt, m) {
     for (let k = 0; k + 1 < S.length; k++) {
       const a = S[k], b = S[k + 1];
-      gPoly(g, [off(a, a0, h), off(b, a0, h), off(b, a1, h), off(a, a1, h)], alt ? alt(a, b) : col, nU(a), bias, alpha);
+      gPoly(g, [off(a, a0, h), off(b, a0, h), off(b, a1, h), off(a, a1, h)], alt ? alt(a, b) : col, nU(a), bias, alpha, m, 0);
     }
   }
   // wall along the track at lateral a between heights h0..h1
@@ -279,7 +293,7 @@
     road(g, R, C) {
       const RW = 1.3;
       for (const S of R) {
-        strip(g, S, -RW, RW, 0, '#4c4c54');
+        strip(g, S, -RW, RW, 0, '#4c4c54', 0, 1, null, 'gravel');
         gTube(g, line(S, -1.16, 0.01), '#e6e6e6', 0.9, 0.001, '#ffffff');
         gTube(g, line(S, 1.16, 0.01), '#e6e6e6', 0.9, 0.001, '#ffffff');
         eachAt(S, 1.0, (q) => gPoly(g, [off(q, -0.06, 0.01, -0.26), off(q, 0.06, 0.01, -0.26), off(q, 0.06, 0.01, 0.26), off(q, -0.06, 0.01, 0.26)], '#f0f0e8', null, 0.002));
@@ -491,18 +505,21 @@
     const capA = !!(fl & SF_A), capB = !!(fl & SF_B), capNear = ahead > 0 ? capB : capA;
     const Lp = (a, lat, up) => [a * fx + lat / TM * rx, a * fy + lat / TM * ry, up / ZM];
     const NUP = [0, 0, 1], NLAT = [rx, ry, 0], NA = [fx, fy, 0];
-    const poly = (pts, colr, n, a) => gPoly(g, pts.map((p) => Lp(p[0], p[1], p[2])), colr, n, 0, a);
+    // (screen slopes of the track's direction and of the lateral one, for the materials' rows)
+    const slA = TX ? TX.slopeOf(fx - fy, (fx + fy) / 2) : 0, slL = TX ? TX.slopeOf(rx - ry, (rx + ry) / 2) : 0;
+    const poly = (pts, colr, n, a, m, sl) => gPoly(g, pts.map((p) => Lp(p[0], p[1], p[2])), colr, n, 0, a, m, sl);
+    const deckM = house || S.deck === 'wood' ? 'plank' : 'paving';
     const seg = (a0, l0, u0, a1, l1, u1, colr, w) => gSeg(g, Lp(a0, l0, u0), Lp(a1, l1, u1), colr, w);
     const tube = (a0, l0, u0, a1, l1, u1, colr, w) => gTube(g, [Lp(a0, l0, u0), Lp(a1, l1, u1)], colr, w);
     const TOP = 0.55;
     function platform(s) {
       const in0 = s * 0.75, out = s * 1.98;
-      if (s !== near) poly([[-0.5, in0, 0], [0.5, in0, 0], [0.5, in0, TOP], [-0.5, in0, TOP]], deck[1], NLAT);
-      poly([[-0.5, in0, TOP], [0.5, in0, TOP], [0.5, out, TOP], [-0.5, out, TOP]], deck[0], NUP);
+      if (s !== near) poly([[-0.5, in0, 0], [0.5, in0, 0], [0.5, in0, TOP], [-0.5, in0, TOP]], deck[1], NLAT, 1, 'brick', slA);
+      poly([[-0.5, in0, TOP], [0.5, in0, TOP], [0.5, out, TOP], [-0.5, out, TOP]], deck[0], NUP, 1, deckM, slL);
       if (S.deck === 'wood' || house) for (let i = 1; i < 8; i++) seg(i / 8 - 0.5, in0, TOP, i / 8 - 0.5, out, TOP, X.shade(deck[0], 0.82), 0.7);
       if (!house) poly([[-0.5, s * 0.78, TOP + 0.01], [0.5, s * 0.78, TOP + 0.01], [0.5, s * 0.94, TOP + 0.01], [-0.5, s * 0.94, TOP + 0.01]], '#e8c828', null);
-      if (s === near) poly([[-0.5, out, 0], [0.5, out, 0], [0.5, out, TOP], [-0.5, out, TOP]], deck[1], NLAT);
-      if (capNear) poly([[ahead * 0.5, in0, 0], [ahead * 0.5, out, 0], [ahead * 0.5, out, TOP], [ahead * 0.5, in0, TOP]], deck[1], NA);
+      if (s === near) poly([[-0.5, out, 0], [0.5, out, 0], [0.5, out, TOP], [-0.5, out, TOP]], deck[1], NLAT, 1, 'brick', slA);
+      if (capNear) poly([[ahead * 0.5, in0, 0], [ahead * 0.5, out, 0], [ahead * 0.5, out, TOP], [ahead * 0.5, in0, TOP]], deck[1], NA, 1, 'brick', slL);
     }
     function fence(a0, l0, a1, l1, kc) {
       if (S.rail === 'glass') {
@@ -529,7 +546,7 @@
     // the ghost train's house: the far wall full height with glowing windows
     function houseWall(s) {
       const wc = X.mix(K[2], '#2a1e30', 0.25), lat = s * 1.98, top = roofUp(pf, lat) - 0.05, glow = col[1];
-      poly([[-0.5, lat, TOP], [0.5, lat, TOP], [0.5, lat, top], [-0.5, lat, top]], wc, NLAT);
+      poly([[-0.5, lat, TOP], [0.5, lat, TOP], [0.5, lat, top], [-0.5, lat, top]], wc, NLAT, 1, 'plank', slA);
       poly([[-0.16, lat, 1.25], [0.16, lat, 1.25], [0.16, lat, 2.15], [-0.16, lat, 2.15]], glow, null);
       seg(0, lat, 1.25, 0, lat, 2.15, '#1a1420', 1); seg(-0.16, lat, 1.7, 0.16, lat, 1.7, '#1a1420', 1);
     }
@@ -553,7 +570,8 @@
       for (let b = 0; b < nb; b++) {
         const t0 = b / nb, t1 = (b + 1) / nb, q0 = [A[0] + dl * t0, A[1] + du * t0], q1 = [A[0] + dl * t1, A[1] + du * t1];
         const bc = S.glass ? roofC : ((j * nb + b) & 1) ? band : roofC;
-        gPoly(g, [Lp(-0.5, q0[0], q0[1]), Lp(0.5, q0[0], q0[1]), Lp(0.5, q1[0], q1[1]), Lp(-0.5, q1[0], q1[1])].map((p) => p), bc, nrm, 0, alpha);
+        gPoly(g, [Lp(-0.5, q0[0], q0[1]), Lp(0.5, q0[0], q0[1]), Lp(0.5, q1[0], q1[1]), Lp(-0.5, q1[0], q1[1])].map((p) => p), bc, nrm, 0, alpha,
+          S.glass ? 'glass' : house ? 'shingle' : 'metal', slA);
       }
     }
     if (S.glass) for (let k = 0; k <= ns; k++) seg(-0.5, pf[k][0], pf[k][1], 0.5, pf[k][0], pf[k][1], K[1], k === 0 || k === ns ? 1.4 : 0.7);
@@ -562,7 +580,7 @@
     // fascia boards under both eaves and, where the station ends, across its end
     const fas = X.shade(roofC, 0.8), FD = S.check ? S.check : 0.2;
     for (const end of [pf[0], pf[ns]]) {
-      poly([[-0.5, end[0], end[1]], [0.5, end[0], end[1]], [0.5, end[0], end[1] - FD], [-0.5, end[0], end[1] - FD]], fas, NLAT);
+      poly([[-0.5, end[0], end[1]], [0.5, end[0], end[1]], [0.5, end[0], end[1] - FD], [-0.5, end[0], end[1] - FD]], fas, NLAT, 1, 'plank', slA);
       if (S.check) for (let i = 0; i < 8; i++) poly([[i / 8 - 0.5, end[0], end[1] - FD], [i / 8 - 0.375, end[0], end[1] - FD], [i / 8 - 0.375, end[0], end[1]], [i / 8 - 0.5, end[0], end[1]]], i & 1 ? '#fbfaf5' : '#20222b', null);
     }
     if (house) for (const end of [pf[0], pf[ns]]) tube(-0.5, end[0], end[1] - 0.03, 0.5, end[0], end[1] - 0.03, col[1], 1.1);
@@ -795,13 +813,99 @@
     if (!thin) beam(view, ctx, wx - ox * 0.6, wy - oy * 0.6, top - 0.05, wx + ox * 0.6, wy + oy * 0.6, top - 0.05, X.shade(c2, 0.9), 2.4);
   }
 
+  // ---------------------------------------------------- supports as sprites
+  // A tile's supports are vectors (a steel column is 5 to 7 canvas calls, a
+  // timber trestle 20 to 40), drawn every frame, and they change only with
+  // the track, the land and what stands under them: at 5x throttle they were
+  // 2.4 ms of a profiled busy frame at zoom 1 and 4.5 ms at zoom 0.25. In a
+  // view's own frames (not picks, ghosts or the see-through supports) each
+  // tile's supports are a sprite of their own, keyed by the piece tile, the
+  // view rotation and the scale: the same drawing rasterised once on whole
+  // device pixels (its origin on a multiple of 16 L-px), so it differs from
+  // the direct drawing only by the rounding of antialiased edges. A change
+  // of the map near the tile (not one of looks only: litter, a full bin)
+  // makes it again.
+  const SUP = new Map();
+  let supVer = 0, supUid = 0, tver = null;
+  /** false: supports drawn directly every frame (for comparisons). */
+  CL.supportSprites = true;
+  G.events.on('mapChanged', (e) => {
+    if (e && e.look) return;
+    if (!tver || tver.length !== M.W * M.H || !e || (e.x1 - e.x0 + 5) * (e.y1 - e.y0 + 5) > 4096) { supVer++; return; }
+    // (a support reads the land up to a tile and a half away: gallows, bents)
+    const x0 = Math.max(0, e.x0 - 2), y0 = Math.max(0, e.y0 - 2), x1 = Math.min(M.W - 1, e.x1 + 2), y1 = Math.min(M.H - 1, e.y1 + 2);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) tver[y * M.W + x]++;
+  });
+  const supReset = () => { supVer++; SUP.clear(); tver = null; };
+  G.events.on('mapReset', supReset);
+  G.events.on('skinChanged', supReset);
+  // the box of a drawing: a context that only measures
+  const BB = {
+    x0: 0, x1: 0, y0: 0, y1: 0, lineWidth: 1, fillStyle: '', strokeStyle: '', lineCap: 'butt', lineJoin: 'miter', globalAlpha: 1,
+    reset() { this.x0 = this.y0 = 1e9; this.x1 = this.y1 = -1e9; this.lineWidth = 1; },
+    pt(x, y, m) { if (x - m < this.x0) this.x0 = x - m; if (x + m > this.x1) this.x1 = x + m; if (y - m < this.y0) this.y0 = y - m; if (y + m > this.y1) this.y1 = y + m; },
+    fillRect(x, y, w, h) { this.pt(x, y, 1); this.pt(x + w, y + h, 1); },
+    moveTo(x, y) { this.pt(x, y, this.lineWidth + 1); },
+    lineTo(x, y) { this.pt(x, y, this.lineWidth + 1); },
+    ellipse(x, y, rx, ry) { const r = Math.max(rx, ry) + this.lineWidth + 1; this.pt(x, y, r); },
+    arc(x, y, r) { this.pt(x, y, r + this.lineWidth + 1); },
+    rect(x, y, w, h) { this.pt(x, y, this.lineWidth + 1); this.pt(x + w, y + h, this.lineWidth + 1); },
+    beginPath() {}, closePath() {}, fill() {}, stroke() {}, save() {}, restore() {}, setLineDash() {},
+  };
+  function supportsCached(view, ctx, type, def, n, x, y, elz, d, col) {
+    if (!CL.supportSprites || ctx !== view.ctx || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+    if (!tver || tver.length !== M.W * M.H) { tver = new Uint32Array(M.W * M.H); supVer++; }
+    if (SUP.size > 30000) SUP.clear();
+    const key = (((n & 255) * 1024 + x) * 1024 + y) * 4096 + (Math.round(elz * 4) & 4095), tv = tver[y * M.W + x];
+    let e = SUP.get(key);
+    if (!e || e.def !== def || e.x !== x || e.y !== y || e.z !== elz || e.n !== n || e.d !== d || e.c !== col[2] || e.type !== type || e.ver !== supVer || e.tv !== tv) {
+      e = { def, x, y, z: elz, n, d, c: col[2], col, type, ver: supVer, tv, r: [null, null, null, null] };
+      SUP.set(key, e);
+    }
+    const rot = view.rot;
+    let r = e.r[rot];
+    if (!r) {
+      // the drawing's box, measured (and counted) once
+      BB.reset();
+      const rec = {};
+      TAL.rec = rec;
+      try { supports(view, BB, type, def, n, x, y, elz, d, col); } catch (err) { r = null; TAL.rec = null; supports(view, ctx, type, def, n, x, y, elz, d, col); return; } finally { TAL.rec = null; }
+      r = e.r[rot] = { empty: BB.x0 > BB.x1, ax: 0, ay: 0, w: 0, h: 0, key: '', tal: rec, k: -1, spr: null, pv: null };
+      if (!r.empty) {
+        // (on a multiple of 16 L-px: whole device px at every zoom and at DPR 1.25)
+        r.ax = Math.floor(BB.x0 / 16) * 16; r.ay = Math.floor(BB.y0 / 16) * 16;
+        r.w = Math.ceil(BB.x1 - r.ax); r.h = Math.ceil(BB.y1 - r.ay);
+        r.key = 'tsup:' + (++supUid) + ':' + rot;
+        r.pv = Object.create(view); r.pv.rot = rot;
+      }
+      return r.empty ? undefined : blitSupports(view, ctx, e, r, false);
+    }
+    for (const k in r.tal) tally(k, r.tal[k]);
+    if (!r.empty) blitSupports(view, ctx, e, r);
+  }
+  function blitSupports(view, ctx, e, r) {
+    if (r.k !== view.k) {
+      r.k = view.k;
+      const ax = r.ax, ay = r.ay, pv = r.pv;
+      r.spr = view.sprite(r.key, () => ({
+        w: r.w, h: r.h, ax: 0, ay: 0,
+        draw(c) {
+          TAL.mute = true;
+          c.translate(-ax, -ay);
+          try { supports(pv, c, e.type, e.def, e.n, e.x, e.y, e.z, e.d, e.col); } finally { TAL.mute = false; }
+        },
+      }));
+    }
+    view.blit(ctx, r.spr, r.ax, r.ay);
+  }
+
   // ----------------------------------------------------------------- cars
   // Adapted from Lift Hill Tycoon (MIT), src/16_vehicles.js:1660-1700
   // (polyL: per-face light and a dark outline at full detail) and
   // :1745-1775 (riders): the part lists of the flat car shapes (the format
   // above the car shapes in 46-track.ui.js) drawn in A's manner.
   const B = { tsx: 0, tsy: 0, rsx: 0, rsy: 0, usx: 0, usy: 0, lx: 0, ly: 0, st: 1, sr: 1, su: 1, ft: 1, fr: 1, fu: 1,
-    tu: 0, tv: 0, tz: 0, uu: 0, uv: 0, uz: 0, ru: 0, rv: 0, rz: 0, vt: 0, vr: 0, vu: 0, color: '', trim: '', ol: false };
+    tu: 0, tv: 0, tz: 0, uu: 0, uv: 0, uz: 0, ru: 0, rv: 0, rz: 0, vt: 0, vr: 0, vu: 0, color: '', trim: '', ol: false, view: null };
   function setBasis(rot, lx, ly, d) {
     const tx = d.tx, ty = d.ty, tz = d.tz, ux = d.ux, uy = d.uy, uz = d.uz;
     const rx = uy * tz - uz * ty, ry = uz * tx - ux * tz, rz = ux * ty - uy * tx;
@@ -916,6 +1020,10 @@
     // driver keeps the helmet below
     const RH = G.classic.riderHead;
     if (kind !== 'k' && RH && B.ol && B.usy < -1) {
+      const RS = G.classic.riderSprite, v = B.view;
+      // (in a view's own canvas: the bust from the sprite atlas, on whole device pixels as the stamp's
+      // nearest-pixel copy lands)
+      if (RS && v && ctx === v.ctx) { v.blit(ctx, RS(v, RG.riderLook(id), up, B.vt > 0 ? 1 : 0), x0 + c1 * B.usx, y0 + c1 * B.usy + 1.5); return; }
       const spr = RH(RG.riderLook(id), up, B.vt > 0 ? 1 : 0);
       ctx.save(); ctx.translate(x0 + c1 * B.usx, y0 + c1 * B.usy + 1.5); spr.draw(ctx); ctx.restore();
       return;
@@ -1001,6 +1109,7 @@
   }
   function carA(view, ctx, lx, ly, d) {
     setBasis(view.rot, lx, ly, d);
+    B.view = view;
     const sh = d.shape;
     B.ol = !d.lod;
     ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
@@ -1065,7 +1174,7 @@
   const SKT = CL.skin;
   const fams = {};
   for (const f of FAMILIES) fams[f] = familyPainter;
-  G.skins.register('classic', { track: { families: fams, supports: { column: supports } } });
+  G.skins.register('classic', { track: { families: fams, supports: { column: supportsCached } } });
   // Station and car records from the flat tables (filled by 46/49-*.ui.js, which load after this file).
   function sync() {
     const flat = G.skins.get('flat');
