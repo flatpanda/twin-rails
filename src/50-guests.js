@@ -78,6 +78,9 @@
   var attr = [];               // open attractions: [{ride, x, y, see2, flow, ap}] (survey)
   var talk = [];               // the same, the most talked-about first
   var facts = {};              // ride id -> its entry in attr
+  var rideKeys = Object.create(null), shopKeys = Object.create(null);
+  function rideNavKey(id) { return rideKeys[id] || (rideKeys[id] = 'ride:' + id); }
+  function shopNavKey(id) { return shopKeys[id] || (shopKeys[id] = 'shop:' + id); }
   var mapWant = 0.22;          // chance that a guest passing the kiosk takes a park map
   var adRide = 0;              // id of the ride a marketing campaign advertises (0: none)
   var agg = emptyAgg();        // census for the rating providers and the UI
@@ -490,14 +493,28 @@
   /** Does he go astray on this tile, on his way to nav target `key` at tile `to`? (Takes the step when he does.) */
   function astray(g, key, to) {
     if (g.inv.map || !to || (g.sg !== undefined && tickNow - g.sg < SIGN_GUIDE)) return false;
-    var d = N.dist(key, g.tx, g.ty, g.tz);
-    if (d < MAZE_NEAR || N.exits(g.tx, g.ty, g.tz) < 3) return false;
-    var p = (d / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
+    var s = N.stepFor(key, g.tx, g.ty, g.tz, g.id, false, MAZE_NEAR);
+    if (s.dist < MAZE_NEAR || s.exits < 3) return false;
+    var p = (s.dist / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
     if (p <= 0 || !G.rng.chance(Math.min(MAZE_MAX, p))) return false;
     if (!Wk.stroll(g, G.rng.next())) return false;
     g.lo += MAZE_LOST;
     if (g.lo >= LOST) say(g, 'lost');
     return true;
+  }
+  /** Step toward nav target `key` at `to`, checking astray with a single nav lookup. Returns 2 if astray, else Wk.toward result. */
+  function walkToward(g, key, to) {
+    if (g.inv.map || !to || (g.sg !== undefined && tickNow - g.sg < SIGN_GUIDE)) return Wk.toward(g, key, g.id);
+    var s = N.stepFor(key, g.tx, g.ty, g.tz, g.id, false, MAZE_NEAR);
+    if (s.dist >= MAZE_NEAR && s.exits >= 3) {
+      var p = (s.dist / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
+      if (p > 0 && G.rng.chance(Math.min(MAZE_MAX, p)) && Wk.stroll(g, G.rng.next())) {
+        g.lo += MAZE_LOST;
+        if (g.lo >= LOST) say(g, 'lost');
+        return 2;
+      }
+    }
+    return Wk.towardDir(g, s.dir);
   }
   function noRoute(g) {
     if (!Wk.onPath(g)) { g.s = g.s === ST.LEAVE || g.s === ST.ARRIVE ? g.s : ST.WALK; rescue(g); return; }
@@ -512,7 +529,7 @@
    * keeps him away. tell: he stands in front of it, and the reason is recorded as a thought.
    * dist: tiles to walk there (choosing from afar). The figures of the ride come from the survey.
    */
-  function rate(g, ride, tell, dist, pq) {
+  function rate(g, ride, tell, dist, pq, way) {
     var a = facts[ride.id];
     if (!a || !a.rated || !R.canJoin(pq || ride)) return 0;
     var e = a.e, i = a.i, nz = a.nz, v = g.inv.v, id = ride.id;
@@ -532,7 +549,8 @@
     var line = ride.queue.length, room = a.room;
     if (pq && pq !== ride) { line = pq.queue.length; room = Math.max(1, R.queueCapacity(pq)); }      // (the queue of the station he stands at)
     if (!tell) {
-      line += onWay(id);
+      var w = way !== undefined ? way : state().way;
+      line += (w && w[id]) || 0;
       if (dist > SIGHT) line = Math.max(0, line - (dist - SIGHT) * a.flow);
       if (line >= room) return FULL;
     }
@@ -546,7 +564,7 @@
     var d = 0.35 + (a.tr && e < TRIP ? TRIP : e) / 8, rd = g.rd, times = 0;
     if (i >= g.p0 && i <= g.p1) d += 0.25;
     for (var k = 0; k < rd.length; k++) if (rd[k] === id) times++;
-    if (times) d *= Math.pow(AGAIN, times);
+    if (times) d *= times < 16 ? AGAIN_POW[times] : Math.pow(AGAIN, times);
     if (rd.length && rd[rd.length - 1] === id) d *= 0.3;
     d *= 1 - 0.12 * Math.min(4, rounds);
     d *= 1 - 0.4 * Math.min(1, line / room);            // a nearly full line may be full on arrival
@@ -566,6 +584,8 @@
   var BOARD_LINE = 1.5, BOARD_WAIT = 1.3;      // a queue-time board: how much longer a line he joins, and how much longer he waits in it
   var ROOFED = 0.4, DRY_DRAW = 0.9;    // exposure up to which a ride counts as under cover; what rain adds to its draw
   var AGAIN = 0.7;             // how much less a ride draws each time the guest has been on it
+  var AGAIN_POW = [];
+  for (var ai = 0; ai < 16; ai++) AGAIN_POW[ai] = Math.pow(AGAIN, ai);
   var PICKY = 0.42, ITCH = 0.2;        // how good a ride must look to be worth the walk; how far boredom lowers that
   var FULL = -1;               // rate(): he would go, but the line will be full when he gets there
   // A ride is seen from SIGHT tiles, a bigger one from farther: SEE_E tiles more for each point of
@@ -643,19 +663,19 @@
    * ride that is new to him, suits him and has room in its line, however far it is.
    */
   function hearOf(g) {
-    var step = stepCost(g);
+    var step = stepCost(g), way = state().way;
     for (var k = 0; k < talk.length; k++) {
       var a = talk[k], ride = a.ride, id = ride.id;
       if (g.rd.indexOf(id) >= 0 || !suits(g, a)) continue;
       var dx = a.x - g.x, dy = a.y - g.y, d2 = dx * dx + dy * dy;
       if (d2 <= a.see2 || g.kn.indexOf(id) >= 0) continue;         // seen or known, and passed over just now
       var far = Math.sqrt(d2);
-      var line = far > HOP_MIN && lines.length ? hopFor(g, a.qx, a.qy, far, id) : null;
-      if (rate(g, ride, false, far) - (line ? hopLeft : far) * step <= PICKY - ITCH || N.dist('ride:' + id, g.tx, g.ty, g.tz) < 0) continue;
+      var line = far > HOP_MIN && lines.length ? hopFor(g, a.qx, a.qy, far, id, way) : null;
+      if (rate(g, ride, false, far, null, way) - (line ? hopLeft : far) * step <= PICKY - ITCH || N.dist(a.navKey, g.tx, g.ty, g.tz) < 0) continue;
       learn(g, id);
       say(g, 'heard', id);
       R.noteInterest(ride, true);
-      if (line && N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) >= 0) headFor(g, ride, line.ride, hopIn, hopOut); else headFor(g, ride);
+      if (line && N.dist(hopInKey, g.tx, g.ty, g.tz) >= 0) headFor(g, ride, line.ride, hopIn, hopOut); else headFor(g, ride);
       return true;
     }
     return false;
@@ -675,9 +695,9 @@
   var TRIP = 3.2;
   var HOP_MIN = 12, HOP_NEAR = 16, HOP_OFF = 24, HOP_WORTH = 0.9, LINE_MIN = 14;     // tiles
   var HOP_EASE = 0.3;
-  var lines = [], hopLeft = 0, hopIn = null, hopOut = null;
-  function hopFor(g, tx, ty, far, target) {
-    var best = null, bd = far * HOP_WORTH, gx = g.x, gy = g.y;
+  var lines = [], hopLeft = 0, hopIn = null, hopInKey = '', hopOut = null;
+  function hopFor(g, tx, ty, far, target, way) {
+    var best = null, bd = far * HOP_WORTH, gx = g.x, gy = g.y, w = way !== undefined ? way : state().way;
     for (var i = 0; i < lines.length; i++) {
       var a = lines[i], p = a.tp, ride = a.ride, ins = p.ins, outs = p.outs, k, j;
       if (ride.id === target || ride.broken || ride.status !== 'open') continue;
@@ -689,8 +709,8 @@
         for (j = 0; j < outs.length; j++) {
           var qo = outs[j], d = d0 + Math.abs(qo.x - tx) + Math.abs(qo.y - ty) + qi.trip[j];
           if (d - d0 - qi.trip[j] > HOP_OFF || d >= bd) continue;
-          if (qi.q.queue.length + onWay(qi.q.id) >= qi.room) break;       // (and a place in the line)
-          bd = d; best = a; hopIn = qi.q; hopOut = qo.q;
+          if (qi.q.queue.length + ((w && w[qi.q.id]) || 0) >= qi.room) break;       // (and a place in the line)
+          bd = d; best = a; hopIn = qi.q; hopInKey = qi.navKey; hopOut = qo.q;
         }
       }
     }
@@ -709,7 +729,7 @@
     var far = Math.abs(gate.x + 0.5 - g.x) + Math.abs(gate.y + 0.5 - g.y);
     if (far <= HOP_MIN) return false;
     var line = hopFor(g, gate.x + 0.5, gate.y + 0.5, far, 0);
-    if (!line || N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) < 0) return false;
+    if (!line || N.dist(hopInKey, g.tx, g.ty, g.tz) < 0) return false;
     say(g, 'hopHome', line.ride.id);
     takeLine(g, line.ride, hopIn, hopOut, HOME, '');
     return true;
@@ -718,12 +738,12 @@
   /** Look around (and think of the rides he knows of, or at the park map) for a ride worth the walk. */
   function pickRide(g) {
     if (g.nau > 45 || !attr.length) return false;
-    var ad = adRide, v = g.inv.v;
+    var ad = adRide, v = g.inv.v, way = state().way;
     // The longer since the last ride, the less choosy: after BORED ticks nearly anything he would go on at all will do.
     var map = !!g.inv.map, kn = g.kn, idle = tickNow - g.lf, rng = G.rng;
-    var best = null, bs = PICKY - ITCH * Math.min(1, idle / BORED), next = null, ns = bs, full = 0, step = stepCost(g);
+    var best = null, bestKey = '', bs = PICKY - ITCH * Math.min(1, idle / BORED), next = null, ns = bs, full = 0, step = stepCost(g);
     var wet = rain > 0.15 && !g.inv.umb, dry = false;       // caught in the rain: anybody can tell him where there is a roof
-    var via = null, vi = null, vo = null;
+    var via = null, vi = null, viKey = '', vo = null;
     // A stomach that has not settled keeps him where he is: he sets out for nothing beyond SIGHT. (He
     // used to walk the length of the park to a gentle ride, away from the ride next door that he
     // would have gone on five minutes later.)
@@ -737,19 +757,19 @@
       }
       // Looking round for something to go on and finding it out of order is a let-down every time.
       if (ride.broken && d2 <= SIGHT * SIGHT && tickNow - g.dg > DISGUST) { g.dg = tickNow; mood(g, -1); say(g, 'rideBroke', ride.id); }
-      var far = Math.sqrt(d2), d = rate(g, ride, false, far), line = null;
+      var far = Math.sqrt(d2), d = rate(g, ride, false, far, null, way), line = null;
       if (d <= 0) { if (d === FULL && seen) full++; continue; }
       // A long way off, with a station near him and another near the ride: the walk is those two short ones.
-      if (far > HOP_MIN && lines.length && (line = hopFor(g, a.qx, a.qy, far, ride.id))) far = hopLeft;
+      if (far > HOP_MIN && lines.length && (line = hopFor(g, a.qx, a.qy, far, ride.id, way))) far = hopLeft;
       d = d * (0.75 + 0.5 * rng.float()) - far * step;
-      if (d > bs) { next = best; ns = bs; bs = d; best = ride; dry = roof; via = line; vi = hopIn; vo = hopOut; } else if (d > ns) { ns = d; next = ride; }
+      if (d > bs) { next = best; ns = bs; bs = d; best = ride; bestKey = a.navKey; dry = roof; via = line; vi = hopIn; viKey = hopInKey; vo = hopOut; } else if (d > ns) { ns = d; next = ride; }
     }
-    if (best && N.dist('ride:' + best.id, g.tx, g.ty, g.tz) >= 0) {
+    if (best && N.dist(bestKey, g.tx, g.ty, g.tz) >= 0) {
       R.noteInterest(best, true);
       if (best.id === ad) say(g, 'advert', best.id);
       else if (dry) say(g, 'shelter', best.id);
       if (next && g.rd.indexOf(next.id) < 0) learn(g, next.id);      // "and that one afterwards"
-      if (via && N.dist('ride:' + vi.id, g.tx, g.ty, g.tz) >= 0) { say(g, 'hop', via.ride.id); headFor(g, best, via.ride, vi, vo); }
+      if (via && N.dist(viKey, g.tx, g.ty, g.tz) >= 0) { say(g, 'hop', via.ride.id); headFor(g, best, via.ride, vi, vo); }
       else headFor(g, best);
       return true;
     }
@@ -830,10 +850,10 @@
       var home = g.nx === HOME, item = g.ni, goal = g.nv === ride.id && !home ? R.get(g.nx) : null, fa = goal ? facts[goal.id] : null;
       drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni');
       if (home) { count('hops'); count('hopsHome'); g.s = ST.LEAVE; g.tg = 0; g.w = 0; }
-      else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist('ride:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
+      else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist(fa.navKey, g.tx, g.ty, g.tz) >= 0) {
         count('hops');
         headFor(g, goal);
-      } else if (goal && item && !R.isAttraction(goal) && S.canSell(goal, item) && N.dist('shop:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
+      } else if (goal && item && !R.isAttraction(goal) && S.canSell(goal, item) && N.dist(shopNavKey(goal.id), g.tx, g.ty, g.tz) >= 0) {
         count('hops');
         g.s = ST.GOSHOP; g.tg = goal.id; g.it = item; g.t = tickNow;
       }
@@ -1023,12 +1043,12 @@
     var far = reach || (g.inv.map ? 500 : 48), lvl = what === 'food' ? g.hun : what === 'drink' ? g.thi : 0;
     var via = null, vi = null, vo = null, hop = false;
     for (var k = 0; k < shops.length; k++) {
-      var shop = shops[k], d = N.dist('shop:' + shop.id, g.tx, g.ty, g.tz), line = null;
+      var shop = shops[k], d = N.dist(shopNavKey(shop.id), g.tx, g.ty, g.tz), line = null;
       if (d < 0) continue;
       // A long way off, with a station near him and another near the stall: the walk is those two short ones.
       if (d > HOP_MIN && lines.length) {
         var m = Math.abs(shop.x + 0.5 - g.x) + Math.abs(shop.y + 0.5 - g.y);
-        if (m > HOP_MIN && (line = hopFor(g, shop.x + 0.5, shop.y + 0.5, m, 0)) && N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) >= 0) d = hopLeft; else line = null;
+        if (m > HOP_MIN && (line = hopFor(g, shop.x + 0.5, shop.y + 0.5, m, 0)) && N.dist(hopInKey, g.tx, g.ty, g.tz) >= 0) d = hopLeft; else line = null;
       }
       if (d > far) continue;
       var its = S.itemsOf(shop);
@@ -1299,7 +1319,7 @@
     var far = [];
     for (var i = 0; i < attr.length; i++) {
       var a = attr[i], dx = a.x - x - 0.5, dy = a.y - y - 0.5, d2 = dx * dx + dy * dy;
-      if (d2 > a.see2 && N.dist('ride:' + a.ride.id, x, y, z) >= 0) far.push({ id: a.ride.id, d2: d2 });
+      if (d2 > a.see2 && N.dist(a.navKey, x, y, z) >= 0) far.push({ id: a.ride.id, d2: d2 });
     }
     far.sort(function (p, q) { return p.d2 - q.d2 || p.id - q.id; });
     ids = signs[k] = far.slice(0, SIGN_RIDES).map(function (f) { return f.id; });
@@ -1392,7 +1412,8 @@
       case ST.GORIDE:
         ride = R.get(g.tg);
         var pq = ride && g.hi ? plat(g, ride) : ride;            // the platform he boards at
-        if (!ride || ride.status !== 'open' || ride.broken || !R.navPoint(pq)) { turnedBack(g, ride); return; }
+        var pnp = ride ? R.navPoint(pq) : null;
+        if (!ride || ride.status !== 'open' || ride.broken || !pnp) { turnedBack(g, ride); return; }
         if (retch(g)) { learn(g, ride.id); return; }
         onTile(g);
         // On a long walk the ride has to wait when something else gets pressing: he comes back to it afterwards.
@@ -1401,9 +1422,8 @@
           g.tk = tickNow + 56 + ((g.id * 7) & 31);
           if (!g.ni && !g.hm && (g.hun > PRESSING || g.thi > PRESSING || g.bat > PRESSING || g.en < WEARY) && needs(g)) { learn(g, ride.id); return; }
         }
-        if (astray(g, 'ride:' + pq.id, R.navPoint(pq))) return;
-        r = Wk.toward(g, 'ride:' + pq.id, g.id);
-        if (r === 1) return;
+        r = walkToward(g, rideNavKey(pq.id), pnp);
+        if (r >= 1) return;
         if (r < 0) { noRoute(g); return; }
         // At the entrance: only now does the length of the line count (it changes while he walks).
         if (!R.canJoin(pq)) { turnedBack(g, ride); return; }
@@ -1429,7 +1449,7 @@
       case ST.UNQ:
         ride = R.get(g.tg);
         if (ride && g.hi) ride = plat(g, ride);
-        if (ride && Wk.toward(g, 'ride:' + ride.id, g.id) === 1) return;
+        if (ride && Wk.toward(g, rideNavKey(ride.id), g.id) === 1) return;
         g.s = ST.WALK; g.tg = 0;
         return;
 
@@ -1438,9 +1458,8 @@
         if (!shop || !S.canSell(shop, g.it)) { g.s = ST.WALK; g.tg = 0; return; }
         if (retch(g)) return;
         onTile(g);
-        if (astray(g, 'shop:' + shop.id, S.front(shop))) return;
-        r = Wk.toward(g, 'shop:' + shop.id, g.id);
-        if (r === 1) return;
+        r = walkToward(g, shopNavKey(shop.id), S.front(shop));
+        if (r >= 1) return;
         if (r < 0) { noRoute(g); return; }
         if (!buy(g, shop, g.it)) { g.s = ST.WALK; g.tg = 0; }
         return;
@@ -1583,6 +1602,7 @@
     else if (guardNear(g.x, g.y)) say(g, 'guardsSafe');
   }
   function fountainNear(x, y) {
+    if (G.scenery && G.scenery.fountainNear) return G.scenery.fountainNear(x, y);
     for (var j = y - FOUNTAIN_R; j <= y + FOUNTAIN_R; j++) for (var i = x - FOUNTAIN_R; i <= x + FOUNTAIN_R; i++) {
       var l = M.inBounds(i, j) ? M.els[j * M.W + i] : null;
       if (l) for (var k = 0; k < l.length; k++) if ((l[k].t === 'scenery' || l[k].t === 'scenery.big') && String(l[k].k).indexOf('fountain') === 0) return true;
@@ -1714,6 +1734,7 @@
         p = R.navPoint(ride);
         if (p) { attr.push(facts[ride.id] = look(ride)); if (facts[ride.id].tp) lines.push(facts[ride.id]); }
       } else if (S.isShop(ride) && ride.status === 'open') {
+        shopNavKey(ride.id);
         var f = S.front(ride);
         if (f.connected) {
           p = f;
@@ -1737,7 +1758,7 @@
     var a = [];
     for (var i = 0; i < attr.length; i++) {
       var f = attr[i], o = {};
-      for (var k in f) o[k] = f[k];
+      for (var k in f) if (k !== 'navKey') o[k] = f[k];
       o.ride = f.ride.id;
       if (f.tp) {
         o.tp = {
@@ -1760,9 +1781,10 @@
       if (!ride) return false;
       for (k in o) f[k] = o[k];
       f.ride = ride;
+      f.navKey = rideNavKey(ride.id);
       if (o.tp) {
         var ins = [], outs = [];
-        for (k = 0; k < o.tp.ins.length; k++) { var e = o.tp.ins[k], q = R.get(e.q); if (!q) return false; ins.push({ q: q, x: e.x, y: e.y, room: e.room, trip: e.trip.slice() }); }
+        for (k = 0; k < o.tp.ins.length; k++) { var e = o.tp.ins[k], q = R.get(e.q); if (!q) return false; ins.push({ q: q, navKey: rideNavKey(q.id), x: e.x, y: e.y, room: e.room, trip: e.trip.slice() }); }
         for (k = 0; k < o.tp.outs.length; k++) { var u = o.tp.outs[k], qo = R.get(u.q); if (!qo) return false; outs.push({ q: qo, x: u.x, y: u.y }); }
         f.tp = { ins: ins, outs: outs };
       }
@@ -1802,7 +1824,7 @@
       tp = { ins: [], outs: [] };
       for (var ps = R.platforms(ride), k = 0; k < ps.length; k++) {
         var q = ps[k], qn = q === ride ? np : R.navPoint(q);
-        if (q.entrance) tp.ins.push({ q: q, x: qn ? qn.x + 0.5 : q.entrance.x + 0.5, y: qn ? qn.y + 0.5 : q.entrance.y + 0.5, room: Math.max(1, R.queueCapacity(q)), trip: [] });
+        if (q.entrance) tp.ins.push({ q: q, navKey: rideNavKey(q.id), x: qn ? qn.x + 0.5 : q.entrance.x + 0.5, y: qn ? qn.y + 0.5 : q.entrance.y + 0.5, room: Math.max(1, R.queueCapacity(q)), trip: [] });
         if (q.exit) tp.outs.push({ q: q, x: q.exit.x + 0.5, y: q.exit.y + 0.5 });
       }
       // what a trip from each entrance to each exit takes, in tiles of walking (without the trains
@@ -1813,7 +1835,7 @@
       }
     }
     return {
-      ride: ride, x: ride.x + ride.w / 2, y: ride.y + ride.h / 2, see2: see * see, rated: !!ride.ratings,
+      ride: ride, navKey: rideNavKey(ride.id), x: ride.x + ride.w / 2, y: ride.y + ride.h / 2, see2: see * see, rated: !!ride.ratings,
       board: !!np && R.hasQueue(ride) && P.hasItem(np.x, np.y, np.z, 'board'),
       e: e, i: rt.intensity, nz: rt.nausea, price: R.priceOf(ride), value: value, dry: dry, tr: transport, tp: tp,
       qx: np ? np.x + 0.5 : ride.x + ride.w / 2, qy: np ? np.y + 0.5 : ride.y + ride.h / 2,        // where its queue line begins
@@ -2209,7 +2231,7 @@
         list[i] = adopt(list[i]);
         byId[list[i].id] = list[i];
       }
-      crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; stale = true; anyGone = false;
+      crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; rideKeys = Object.create(null); shopKeys = Object.create(null); stale = true; anyGone = false;
       if (state.guests.sv && !unpackSurvey(state.guests.sv)) delete state.guests.sv;     // (stale stays true: surveyed on the next tick)
       var cr = state.guests.cr, cells = M.W * M.H;
       if (cr && cr.length) {                  // the crowd grids of the last census

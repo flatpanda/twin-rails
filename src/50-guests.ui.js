@@ -11,16 +11,27 @@
     var st = G.state && G.state.guests, list = st && st.list;
     if (!list || !list.length) return;
     var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, now = G.state.clock.tick, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
-    var EAT = PO.EAT, ok = EAT !== undefined, hand = L.ITEM;
-    for (var i = 0; i < list.length; i++) {
-      var g = list[i], s = g.s, pose, item = (g.look >> 16) & 7;
+    var EAT = PO.EAT, ok = EAT !== undefined, hand = L.ITEM, FOOD = hand.FOOD, DRINK = hand.DRINK;
+    var rot = view.rot;
+    var ax = rot === 0 || rot === 1 ? 32 : -32, ay = rot === 1 || rot === 2 ? 32 : -32;
+    var bx = rot === 0 || rot === 3 ? 16 : -16, by = rot === 0 || rot === 1 ? 16 : -16;
+    var vx0 = view.vx0 - 32, vx1 = view.vx1 + 32, vy0 = view.vy0 - 32, vy1 = view.vy1 + 32;
+    for (var i = 0, len = list.length; i < len; i++) {
+      var g = list[i], s = g.s;
       if (s === ST.RIDE || s === ST.TOILET || s === ST.AID || s === ST.HELD || s === ST.GONE) continue;
+      var x = g.x, y = g.y;
+      if (g.n > 0) { x += g.vx * alpha; y += g.vy * alpha; }
+      var px = ax * x + ay * y;
+      if (px < vx0 || px > vx1) continue;
+      var py = bx * x + by * y - g.z * 8;
+      if (py < vy0 || py > vy1) continue;
+      var pose, item = (g.look >> 16) & 7;
       // Upper-body poses (they keep walking): just off a great ride he jumps for joy, near a show he
       // waves, with something to eat or drink he takes a bite or a sip now and then.
       pose = !ok ? -1 : jumping(g, now) ? PO.JUMP : now < g.ch && g.n > 0 ? PO.WAVE
-        : item === hand.FOOD || item === hand.DRINK ? (((t + g.id * 11) / 40 | 0) % 3 === 0 ? (item === hand.FOOD ? EAT : PO.DRINK) : -1) : -1;
+        : item === FOOD || item === DRINK ? (((t + g.id * 11) / 40 | 0) % 3 === 0 ? (item === FOOD ? EAT : PO.DRINK) : -1) : -1;
       if (g.n > 0) {
-        var x = g.x + g.vx * alpha, y = g.y + g.vy * alpha, wf = PG.walkFrame(g, g.id);
+        var wf = PG.walkFrame(g, g.id);
         if (pose >= 0) add(view, g.look, pose, PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9), g.dir, x, y, g.z, 'guest', g.id, wf);
         else add(view, g.look, PO.WALK, wf, g.dir, x, y, g.z, 'guest', g.id);
         continue;
@@ -31,7 +42,7 @@
       else if (now < g.ch) pose = PO.CHEER;
       else if (s === ST.QUEUE) pose = PO.QUEUE;
       else if (pose < 0) pose = PO.STAND;
-      add(view, g.look, pose, L.FRAMES[pose] > 1 ? PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9) : 0, g.dir, g.x, g.y, g.z, 'guest', g.id);
+      add(view, g.look, pose, L.FRAMES[pose] > 1 ? PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9) : 0, g.dir, x, y, g.z, 'guest', g.id);
     }
   }, { category: 'guest' });
   /** Just off a ride he loved (his newest thought, at most JUMP_FOR ticks old): he jumps for joy. */

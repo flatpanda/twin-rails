@@ -136,15 +136,18 @@
       w.tx = x; w.ty = y; w.tz = el.z;
       return true;
     },
+    /** Apply a direction already returned by G.nav.next / G.nav.stepFor. */
+    towardDir: function (w, d) {
+      if (d >= 0) return Wk.go(w, d) ? 1 : -1;
+      return d === -1 ? 0 : -1;
+    },
     /**
      * One step along the flow field of nav target `id`. Returns 1 when a step
      * was started, 0 when the walker stands on the target, -1 when there is
      * no route (or the walker is off the paths). free: no-entry signs do not count (staff).
      */
     toward: function (w, id, salt, free) {
-      var d = G.nav.next(id, w.tx, w.ty, w.tz, salt, free);
-      if (d >= 0) return Wk.go(w, d) ? 1 : -1;
-      return d === -1 ? 0 : -1;
+      return Wk.towardDir(w, G.nav.next(id, w.tx, w.ty, w.tz, salt, free));
     },
     /** One random stroll step (G.nav.wander); r: random integer. Returns true when a step was started. */
     stroll: function (w, r, opts) {

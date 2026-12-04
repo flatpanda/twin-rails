@@ -240,6 +240,29 @@
     compCount = c; compDirty = false;
   }
 
+  function nextFrom(n, f, salt) {
+    var dist = f.dist, d = dist[n];
+    if (d === INF) return -2;
+    if (d === 0) return -1;
+    var b = n * 4, c = 0, o0 = 0, o1 = 0, o2 = 0, m, shut = f.free || !bans ? 0 : 1;
+    d--;
+    // (a neighbour one step nearer may still lie behind a sign: it is nearer by another way)
+    m = nNb[b]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 4))) { o0 = 0; c = 1; }
+    m = nNb[b + 1]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 8))) { if (c === 0) o0 = 1; else o1 = 1; c++; }
+    m = nNb[b + 2]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 1))) { if (c === 0) o0 = 2; else if (c === 1) o1 = 2; else o2 = 2; c++; }
+    m = nNb[b + 3]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 2))) { if (c === 0) o0 = 3; else if (c === 1) o1 = 3; else o2 = 3; c++; }
+    if (c === 0) return -2;
+    if (c <= 1) return o0;
+    c = ((salt | 0) >>> 0) % c;
+    return c === 0 ? o0 : c === 1 ? o1 : o2;
+  }
+  function exitsOf(n) {
+    var c = 0;
+    for (var b = n * 4, d = 0; d < 4; d++) { var m = nNb[b + d]; if (m >= 0 && !(nFlag[m] & QUEUE)) c++; }
+    return c;
+  }
+  var stepOut = { dist: -1, exits: 0, dir: -2 };
+
   var N = G.nav = {
     ARRIVED: -1, NONE: -2,
 
@@ -281,21 +304,26 @@
       var n = nodeAt(x, y, z);
       if (n < 0) return -2;
       var f = field(id, free);
-      if (!f) return -2;
-      var dist = f.dist, d = dist[n];
-      if (d === INF) return -2;
-      if (d === 0) return -1;
-      var b = n * 4, c = 0, o0 = 0, o1 = 0, o2 = 0, m, shut = f.free || !bans ? 0 : 1;
-      d--;
-      // (a neighbour one step nearer may still lie behind a sign: it is nearer by another way)
-      m = nNb[b]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 4))) { o0 = 0; c = 1; }
-      m = nNb[b + 1]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 8))) { if (c === 0) o0 = 1; else o1 = 1; c++; }
-      m = nNb[b + 2]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 1))) { if (c === 0) o0 = 2; else if (c === 1) o1 = 2; else o2 = 2; c++; }
-      m = nNb[b + 3]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 2))) { if (c === 0) o0 = 3; else if (c === 1) o1 = 3; else o2 = 3; c++; }
-      if (c === 0) return -2;
-      if (c <= 1) return o0;
-      c = ((salt | 0) >>> 0) % c;
-      return c === 0 ? o0 : c === 1 ? o1 : o2;
+      return f ? nextFrom(n, f, salt) : -2;
+    },
+    /**
+     * Combined dist + exits + next query for a single (id, x, y, z) lookup.
+     * Writes into a reusable scratch object { dist, exits, dir } (dist: -1 when
+     * unreachable; exits: non-queue neighbour count, computed only when dist >= minExits;
+     * dir: same as N.next). Callers must read fields before the next call.
+     */
+    stepFor: function (id, x, y, z, salt, free, minExits) {
+      ready();
+      var n = nodeAt(x, y, z);
+      if (n < 0) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+      var f = field(id, free);
+      if (!f) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+      var d = f.dist[n];
+      if (d === INF) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+      stepOut.dist = d;
+      stepOut.exits = minExits === undefined || d >= minExits ? exitsOf(n) : 0;
+      stepOut.dir = nextFrom(n, f, salt);
+      return stepOut;
     },
     /** Steps from path tile (x, y, z) to the target; -1 when unreachable. */
     dist: function (id, x, y, z, free) {
@@ -307,10 +335,8 @@
     /** Ways on from path tile (x, y, z): linked neighbours that are not queue lines (3 or 4: the path forks here); 0 off the paths. */
     exits: function (x, y, z) {
       ready();
-      var n = nodeAt(x, y, z), c = 0;
-      if (n < 0) return 0;
-      for (var b = n * 4, d = 0; d < 4; d++) { var m = nNb[b + d]; if (m >= 0 && !(nFlag[m] & QUEUE)) c++; }
-      return c;
+      var n = nodeAt(x, y, z);
+      return n < 0 ? 0 : exitsOf(n);
     },
 
     /**

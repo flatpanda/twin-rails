@@ -214,7 +214,7 @@
   G.skins.placeholder('flat', fallback); G.skins.placeholder('shop', fallback);
 
   // Per-ride drawing options (and sprite handles), rebuilt when colours change.
-  var rideOpts = {};
+  var rideOpts = {}, ghostO = null;
   function makeOpts(typeId, dir, colors, fw, fh) {
     var type = R.type(typeId) || { w: fw, h: fh, height: 8 };
     return {
@@ -230,8 +230,9 @@
       if (o && o.c0 === c[0] && o.c1 === c[1] && o.c2 === c[2] && o.dir === ride.dir && o.id === ride.type) return o;
       return (rideOpts[ride.id] = makeOpts(ride.type, ride.dir, c, ride.w, ride.h));
     }
-    var t = R.type(el.type);
-    return makeOpts(el.type, el.dir || 0, el.colors || (t && t.colors) || DEF_COLORS, el.fw || 1, el.fh || 1);
+    var t = R.type(el.type), gc = el.colors || (t && t.colors) || DEF_COLORS, gd = (el.dir || 0) & 3, gw = el.fw || 1, gh = el.fh || 1;
+    if (ghostO && ghostO.id === el.type && ghostO.dir === gd && ghostO.c0 === gc[0] && ghostO.c1 === gc[1] && ghostO.c2 === gc[2] && ghostO.fw === gw && ghostO.fh === gh) return ghostO;
+    return (ghostO = makeOpts(el.type, gd, gc, gw, gh));
   }
   GF.optsFor = optsFor;
   function dims(o) {
@@ -430,7 +431,7 @@
   // (and 'foundation': the plinth under a ride, shop or hut that stands above the ground, GF.foundation)
   G.skins.register('flat', { hut: { entrance: hutSpec, foundation: foundation } });
   // handles of the old skin's pictures go with it
-  G.events.on('skinChanged', function () { riderCache = {}; rideOpts = {}; });
+  G.events.on('skinChanged', function () { riderCache = {}; rideOpts = {}; ghostO = null; });
   RN.registerElementDrawer('ride.hut', {
     category: 'ride',
     draw: function (view, ctx, el, x, y, sx, sy) {

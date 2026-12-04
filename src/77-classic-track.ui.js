@@ -853,12 +853,26 @@
     beginPath() {}, closePath() {}, fill() {}, stroke() {}, save() {}, restore() {}, setLineDash() {},
   };
   function supportsCached(view, ctx, type, def, n, x, y, elz, d, col) {
-    if (!CL.supportSprites || ctx !== view.ctx || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
-    if (!tver || tver.length !== M.W * M.H) { tver = new Uint32Array(M.W * M.H); supVer++; }
-    if (SUP.size > 30000) SUP.clear();
+    if (!CL.supportSprites || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+    const pick = ctx !== view.ctx;
+    if (!tver || tver.length !== M.W * M.H) {
+      if (pick) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+      tver = new Uint32Array(M.W * M.H); supVer++;
+    }
+    if (!pick && SUP.size > 30000) SUP.clear();
     const key = (((n & 255) * 1024 + x) * 1024 + y) * 4096 + (Math.round(elz * 4) & 4095), tv = tver[y * M.W + x];
     let e = SUP.get(key);
-    if (!e || e.def !== def || e.x !== x || e.y !== y || e.z !== elz || e.n !== n || e.d !== d || e.c !== col[2] || e.type !== type || e.ver !== supVer || e.tv !== tv) {
+    const hit = e && e.def === def && e.x === x && e.y === y && e.z === elz && e.n === n && e.d === d && e.c === col[2] && e.type === type && e.ver === supVer && e.tv === tv;
+    if (pick) {
+      const r = hit && e.r[view.rot];
+      if (r) {
+        if (r.empty) return;
+        if (r.k === view.k && r.spr && r.spr.img) { view.blit(ctx, r.spr, r.ax, r.ay); return; }
+      }
+      supports(view, ctx, type, def, n, x, y, elz, d, col);
+      return;
+    }
+    if (!hit) {
       e = { def, x, y, z: elz, n, d, c: col[2], col, type, ver: supVer, tv, r: [null, null, null, null] };
       SUP.set(key, e);
     }
@@ -927,12 +941,15 @@
   const SX = (a, b, c) => B.lx + a * B.tsx + b * B.rsx + c * B.usx, SY = (a, b, c) => B.ly + a * B.tsy + b * B.rsy + c * B.usy;
   function fillOl(ctx, color) {
     ctx.fillStyle = color; ctx.fill();
-    if (B.ol && color.charAt(0) === '#') { ctx.strokeStyle = X.shade(color, 0.45); ctx.lineWidth = 0.6; ctx.stroke(); }
+    if (B.ol && color.charCodeAt(0) === 35) { ctx.strokeStyle = X.shade(color, 0.45); ctx.stroke(); }
   }
   function cquad(ctx, a0, b0, c0, a1, b1, c1, a2, b2, c2, a3, b3, c3, color) {
+    const lx = B.lx, ly = B.ly, tsx = B.tsx, tsy = B.tsy, rsx = B.rsx, rsy = B.rsy, usx = B.usx, usy = B.usy;
     ctx.beginPath();
-    ctx.moveTo(SX(a0, b0, c0), SY(a0, b0, c0)); ctx.lineTo(SX(a1, b1, c1), SY(a1, b1, c1));
-    ctx.lineTo(SX(a2, b2, c2), SY(a2, b2, c2)); ctx.lineTo(SX(a3, b3, c3), SY(a3, b3, c3));
+    ctx.moveTo(lx + a0 * tsx + b0 * rsx + c0 * usx, ly + a0 * tsy + b0 * rsy + c0 * usy);
+    ctx.lineTo(lx + a1 * tsx + b1 * rsx + c1 * usx, ly + a1 * tsy + b1 * rsy + c1 * usy);
+    ctx.lineTo(lx + a2 * tsx + b2 * rsx + c2 * usx, ly + a2 * tsy + b2 * rsy + c2 * usy);
+    ctx.lineTo(lx + a3 * tsx + b3 * rsx + c3 * usx, ly + a3 * tsy + b3 * rsy + c3 * usy);
     ctx.closePath();
     fillOl(ctx, color);
   }
@@ -950,35 +967,43 @@
     const n = pts.length >> 1, px = B.lx, py = B.ly;
     const mx = along ? B.tsx : B.rsx, my = along ? B.tsy : B.rsy, ex = along ? B.rsx : B.tsx, ey = along ? B.rsy : B.tsy;
     const vm = along ? B.vt : B.vr, mu = along ? B.tu : B.ru, mv = along ? B.tv : B.rv, mz = along ? B.tz : B.rz;
+    const usx = B.usx, usy = B.usy, vu = B.vu, uu = B.uu, uv = B.uv, uz = B.uz;
+    const e0x = e0 * ex, e0y = e0 * ey, e1x = e1 * ex, e1y = e1 * ey;
     for (let k = 0; k < n; k++) {
-      const j = (k + 1) % n, m0 = pts[2 * k], c0 = pts[2 * k + 1], m1 = pts[2 * j], c1 = pts[2 * j + 1], dm = m1 - m0, dc = c1 - c0;
-      if (dc * vm - dm * B.vu <= 0) continue;
-      const len = Math.sqrt(dm * dm + dc * dc) || 1, f = litF((dc * mu - dm * B.uu) / len, (dc * mv - dm * B.uv) / len, (dc * mz - dm * B.uz) / len);
+      const j = k + 1 === n ? 0 : k + 1, m0 = pts[2 * k], c0 = pts[2 * k + 1], m1 = pts[2 * j], c1 = pts[2 * j + 1], dm = m1 - m0, dc = c1 - c0;
+      if (dc * vm - dm * vu <= 0) continue;
+      const len = Math.sqrt(dm * dm + dc * dc) || 1, f = litF((dc * mu - dm * uu) / len, (dc * mv - dm * uv) / len, (dc * mz - dm * uz) / len);
       ctx.beginPath();
-      ctx.moveTo(px + m0 * mx + e0 * ex + c0 * B.usx, py + m0 * my + e0 * ey + c0 * B.usy);
-      ctx.lineTo(px + m1 * mx + e0 * ex + c1 * B.usx, py + m1 * my + e0 * ey + c1 * B.usy);
-      ctx.lineTo(px + m1 * mx + e1 * ex + c1 * B.usx, py + m1 * my + e1 * ey + c1 * B.usy);
-      ctx.lineTo(px + m0 * mx + e1 * ex + c0 * B.usx, py + m0 * my + e1 * ey + c0 * B.usy);
+      ctx.moveTo(px + m0 * mx + e0x + c0 * usx, py + m0 * my + e0y + c0 * usy);
+      ctx.lineTo(px + m1 * mx + e0x + c1 * usx, py + m1 * my + e0y + c1 * usy);
+      ctx.lineTo(px + m1 * mx + e1x + c1 * usx, py + m1 * my + e1y + c1 * usy);
+      ctx.lineTo(px + m0 * mx + e1x + c0 * usx, py + m0 * my + e1y + c0 * usy);
       ctx.closePath();
       fillOl(ctx, tint(col, f));
     }
-    const e = (along ? B.sr : B.st) > 0 ? e1 : e0;
+    const e = (along ? B.sr : B.st) > 0 ? e1 : e0, eex = e * ex, eey = e * ey;
     ctx.beginPath();
     for (let k = 0; k < n; k++) {
-      const x = px + pts[2 * k] * mx + e * ex + pts[2 * k + 1] * B.usx, y = py + pts[2 * k] * my + e * ey + pts[2 * k + 1] * B.usy;
+      const x = px + pts[2 * k] * mx + eex + pts[2 * k + 1] * usx, y = py + pts[2 * k] * my + eey + pts[2 * k + 1] * usy;
       if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     }
     ctx.closePath();
     fillOl(ctx, tint(cap === undefined ? col : cap, along ? B.fr : B.ft));
   }
-  const WC = [], WS = [];
+  const WC = [], WS = [], WH_OL = X.shade('#2a2a2e', 0.45);
   for (let k = 0; k < 8; k++) { WC.push(Math.cos(k * Math.PI / 4)); WS.push(Math.sin(k * Math.PI / 4)); }
   function wheel(ctx, a, b, c, r) {
+    const bx = B.lx + a * B.tsx + b * B.rsx + c * B.usx, by = B.ly + a * B.tsy + b * B.rsy + c * B.usy;
+    const rtx = r * B.tsx, rty = r * B.tsy, rux = r * B.usx, ruy = r * B.usy;
     ctx.beginPath();
-    for (let k = 0; k < 8; k++) { const ca = a + r * WC[k], cc = c + r * WS[k]; if (k) ctx.lineTo(SX(ca, b, cc), SY(ca, b, cc)); else ctx.moveTo(SX(ca, b, cc), SY(ca, b, cc)); }
+    for (let k = 0; k < 8; k++) {
+      const x = bx + rtx * WC[k] + rux * WS[k], y = by + rty * WC[k] + ruy * WS[k];
+      if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    }
     ctx.closePath();
-    fillOl(ctx, '#2a2a2e');
-    if (r > 0.21) { ctx.beginPath(); ctx.arc(SX(a, b, c), SY(a, b, c), 1.1, 0, 6.3); ctx.fillStyle = '#9aa0aa'; ctx.fill(); }
+    ctx.fillStyle = '#2a2a2e'; ctx.fill();
+    if (B.ol) { ctx.strokeStyle = WH_OL; ctx.stroke(); }
+    if (r > 0.21) { ctx.beginPath(); ctx.arc(bx, by, 1.1, 0, 6.3); ctx.fillStyle = '#9aa0aa'; ctx.fill(); }
   }
   const DN = 16, DC = [], DS = [];
   for (let k = 0; k < DN; k++) { DC.push(Math.cos(k * 2 * Math.PI / DN)); DS.push(Math.sin(k * 2 * Math.PI / DN)); }
@@ -989,16 +1014,19 @@
   }
   function disc(ctx, r, c0, c1, col, floor, inner) {
     ring(ctx, r + 0.14, c0); ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.fill();
+    ctx.lineWidth = 0.5;
     for (let k = 0; k < DN; k++) {
-      const j = (k + 1) % DN, na = (DC[k] + DC[j]) / 2, nb = (DS[k] + DS[j]) / 2;
+      const j = k + 1 === DN ? 0 : k + 1, na = (DC[k] + DC[j]) * 0.5, nb = (DS[k] + DS[j]) * 0.5;
       if (na * B.vt + nb * B.vr <= 0) continue;
+      const dck = DC[k] * r, dsk = DS[k] * r, dcj = DC[j] * r, dsj = DS[j] * r;
       ctx.beginPath();
-      ctx.moveTo(SX(DC[k] * r, DS[k] * r, c0), SY(DC[k] * r, DS[k] * r, c0)); ctx.lineTo(SX(DC[j] * r, DS[j] * r, c0), SY(DC[j] * r, DS[j] * r, c0));
-      ctx.lineTo(SX(DC[j] * r, DS[j] * r, c1), SY(DC[j] * r, DS[j] * r, c1)); ctx.lineTo(SX(DC[k] * r, DS[k] * r, c1), SY(DC[k] * r, DS[k] * r, c1));
+      ctx.moveTo(SX(dck, dsk, c0), SY(dck, dsk, c0)); ctx.lineTo(SX(dcj, dsj, c0), SY(dcj, dsj, c0));
+      ctx.lineTo(SX(dcj, dsj, c1), SY(dcj, dsj, c1)); ctx.lineTo(SX(dck, dsk, c1), SY(dck, dsk, c1));
       ctx.closePath();
       const cc = tint(col, litF(na * B.tu + nb * B.ru, na * B.tv + nb * B.rv, na * B.tz + nb * B.rz));
-      ctx.fillStyle = ctx.strokeStyle = cc; ctx.lineWidth = 0.5; ctx.fill(); ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle = cc; ctx.fill(); ctx.stroke();
     }
+    if (B.ol) ctx.lineWidth = 0.6;
     if (B.su <= 0) return;
     ring(ctx, r, c1); fillOl(ctx, tint(col, B.fu));
     ring(ctx, r * inner, c1 - 0.12); ctx.fillStyle = tint(floor, B.fu); ctx.fill();
@@ -1009,7 +1037,6 @@
     const RG = G.rides.gfx, x0 = B.lx + a * B.tsx + b * B.rsx, y0 = B.ly + a * B.tsy + b * B.rsy, c1 = sz + 0.55;
     if (kind === 's') { cseg(ctx, a, b - 0.08, sz - 0.72, a, b - 0.08, sz + 0.04, LEGS, 1.7); cseg(ctx, a, b + 0.08, sz - 0.72, a, b + 0.08, sz + 0.04, LEGS, 1.7); }
     else if (kind === 'v') { cseg(ctx, a + 0.02, b - 0.09, sz + 0.02, a + 0.2, b - 0.09, sz - 0.6, LEGS, 1.7); cseg(ctx, a + 0.02, b + 0.09, sz + 0.02, a + 0.2, b + 0.09, sz - 0.6, LEGS, 1.7); }
-    ctx.lineCap = 'butt';
     ctx.beginPath(); ctx.moveTo(x0 + sz * B.usx, y0 + sz * B.usy); ctx.lineTo(x0 + c1 * B.usx, y0 + c1 * B.usy);
     if (B.ol) { ctx.strokeStyle = OUT; ctx.lineWidth = 5.4; ctx.stroke(); }
     ctx.strokeStyle = RG.shirt(id); ctx.lineWidth = 4.2; ctx.stroke();
@@ -1039,30 +1066,35 @@
     ctx.beginPath(); ctx.arc(hx + 0.12 * B.usx, hy + 0.12 * B.usy, 2.5, Math.PI, 6.3); ctx.fillStyle = top; ctx.fill();
   }
   function harness(ctx, a, b, sz) {
+    ctx.strokeStyle = '#2d303a'; ctx.lineWidth = 1.4;
     for (let s = -1; s <= 1; s += 2) {
       const bb = b + s * 0.16;
       ctx.beginPath();
       ctx.moveTo(SX(a - 0.12, bb, sz + 0.7), SY(a - 0.12, bb, sz + 0.7));
       ctx.lineTo(SX(a + 0.2, bb, sz + 0.62), SY(a + 0.2, bb, sz + 0.62));
       ctx.lineTo(SX(a + 0.24, bb, sz + 0.18), SY(a + 0.24, bb, sz + 0.18));
-      ctx.strokeStyle = '#2d303a'; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.stroke();
     }
   }
   const METAL = '#b8bcc4', DK = '#3a3d4a';
   function row(ctx, d, p) {
     const a = p[2], bs = p[3], k0 = p[4], sz = p[5], bar = p[6], n = bs.length, behind = B.st < 0;
+    const hn = bar === 'h' || bar === 's' || bar === 'v';
     let any = false;
-    for (let k = 0; k < n; k++) if (d.ids[d.i0 + k0 + k] !== undefined && k0 + k < d.seats) any = true;
+    if (hn && behind) {
+      for (let k = 0; k < n; k++) if (d.ids[d.i0 + k0 + k] !== undefined && k0 + k < d.seats) { any = true; break; }
+    }
     if (bar === 'l' && behind) cseg(ctx, a + 0.3, bs[0] - 0.24, sz + 0.42, a + 0.3, bs[n - 1] + 0.24, sz + 0.42, METAL, 1.3);
     if (bar === 'k' && behind) cseg(ctx, a + 0.42, -0.14, sz + 0.3, a + 0.42, 0.14, sz + 0.3, DK, 1.3);
     for (let i = 0; i < n; i++) {
-      const k = B.sr > 0 ? i : n - 1 - i, id = d.ids[d.i0 + k0 + k], b = bs[k], hn = bar === 'h' || bar === 's' || bar === 'v';
+      const k = B.sr > 0 ? i : n - 1 - i, id = d.ids[d.i0 + k0 + k], b = bs[k];
       if (hn && behind && any) harness(ctx, a, b, sz);
       if (id !== undefined && k0 + k < d.seats) rider(ctx, d, id, a, b, sz, bar);
       if (hn && !behind) harness(ctx, a, b, sz);
     }
     if (bar === 'l' && !behind) cseg(ctx, a + 0.3, bs[0] - 0.24, sz + 0.42, a + 0.3, bs[n - 1] + 0.24, sz + 0.42, METAL, 1.3);
     if (bar === 'k' && !behind) cseg(ctx, a + 0.42, -0.14, sz + 0.3, a + 0.42, 0.14, sz + 0.3, DK, 1.3);
+    if (B.ol) ctx.lineWidth = 0.6;
   }
   function lodRiders(ctx, d, sp) {
     for (let k = 0; k < sp.length && k < d.seats; k++) {
@@ -1073,14 +1105,15 @@
   // the stretch of rail a hanging car holds on a piece that turns over, as A's tubes
   function drawRail(ctx, d) {
     const r = d.rail, c0 = d.rc;
+    ctx.lineCap = 'round';
     for (let m = 0; m < 3; m++) {
-      const o = m * 9, w = m ? 2.72 : 4.3;
+      const o = m * 9, w = m ? 2.72 : 4.3, base = m ? c0 : X.mix(c0, '#000000', 0.18);
       ctx.beginPath();
       ctx.moveTo(SX(r[o], r[o + 1], r[o + 2]), SY(r[o], r[o + 1], r[o + 2]));
-      for (let k = 1; k < 3; k++) { const j = o + k * 3; ctx.lineTo(SX(r[j], r[j + 1], r[j + 2]), SY(r[j], r[j + 1], r[j + 2])); }
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = X.shade(m ? c0 : X.mix(c0, '#000000', 0.18), 0.82); ctx.lineWidth = w; ctx.stroke();
-      ctx.strokeStyle = X.shade(m ? c0 : X.mix(c0, '#000000', 0.18), 1.28); ctx.lineWidth = w * 0.3; ctx.stroke();
+      ctx.lineTo(SX(r[o + 3], r[o + 4], r[o + 5]), SY(r[o + 3], r[o + 4], r[o + 5]));
+      ctx.lineTo(SX(r[o + 6], r[o + 7], r[o + 8]), SY(r[o + 6], r[o + 7], r[o + 8]));
+      ctx.strokeStyle = X.shade(base, 0.82); ctx.lineWidth = w; ctx.stroke();
+      ctx.strokeStyle = X.shade(base, 1.28); ctx.lineWidth = w * 0.3; ctx.stroke();
     }
   }
   // the trough wall beside a boat (the trains provider measured it into d.wall), in the classic wall colours
@@ -1123,6 +1156,7 @@
     const v = d.first && sh.first ? sh.first : d.last && sh.last ? sh.last : sh.mid, parts = v.parts;
     const ord = v.ord[(B.st > 0 ? 1 : 0) | (B.sr > 0 ? 2 : 0) | (B.su > 0 ? 4 : 0)];
     if (d.wake > 0) wake(ctx, d);
+    ctx.lineWidth = 0.6;
     for (let k = 0; k < ord.length; k++) {
       const o = parts[ord[k]], p = o.p;
       switch (o.t) {
@@ -1138,24 +1172,27 @@
         case 'q':
           if (p[4][0] * B.vt + p[4][1] * B.vr + p[4][2] * B.vu > 0) { const q = p[2]; cquad(ctx, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], p[3]); }
           break;
-        case 'ln': cseg(ctx, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); break;
+        case 'ln': cseg(ctx, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); ctx.lineWidth = 0.6; break;
         case 'dot':
           ctx.beginPath(); ctx.arc(SX(p[2], p[3], p[4]), SY(p[2], p[3], p[4]), p[5], 0, 6.3);
           ctx.fillStyle = p[6]; ctx.fill();
           ctx.strokeStyle = OUT; ctx.lineWidth = 0.5; ctx.stroke();
+          ctx.lineWidth = 0.6;
           break;
         case 'row': row(ctx, d, p); break;
         case 'disc': disc(ctx, p[2], p[3], p[4], p[5], p[6], p[7]); break;
-        case 'heads':
-          for (let hi = 0; hi < p[2].length; hi++) {
-            const hid = d.ids[d.i0 + hi * 2 + (B.sr > 0 ? 1 : 0)];
+        case 'heads': {
+          const RG = G.rides.gfx, hb = B.sr * p[4], hc = p[3], arr = p[2], h0 = B.sr > 0 ? 1 : 0;
+          for (let hi = 0; hi < arr.length; hi++) {
+            const hid = d.ids[d.i0 + hi * 2 + h0];
             if (hid === undefined) continue;
-            const ha = p[2][hi], hb = B.sr * p[4], hc = p[3];
-            cquad(ctx, ha - 0.24, hb, hc, ha + 0.24, hb, hc, ha + 0.24, hb, hc + 0.2, ha - 0.24, hb, hc + 0.2, G.rides.gfx.shirt(hid));
+            const ha = arr[hi];
+            cquad(ctx, ha - 0.24, hb, hc, ha + 0.24, hb, hc, ha + 0.24, hb, hc + 0.2, ha - 0.24, hb, hc + 0.2, RG.shirt(hid));
             ctx.beginPath(); ctx.arc(SX(ha, hb, hc + 0.36), SY(ha, hb, hc + 0.36), 1.9, 0, 6.3);
-            ctx.fillStyle = G.rides.gfx.head(hid)[0]; ctx.fill(); ctx.strokeStyle = OUT; ctx.lineWidth = 0.6; ctx.stroke();
+            ctx.fillStyle = RG.head(hid)[0]; ctx.fill(); ctx.strokeStyle = OUT; ctx.stroke();
           }
           break;
+        }
       }
     }
     if (d.rail && B.vu > -0.6) drawRail(ctx, d);

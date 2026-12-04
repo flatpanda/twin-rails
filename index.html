@@ -562,7 +562,7 @@ button.sb-item:hover { background: var(--hover-bg); }
   window.addEventListener('unhandledrejection', function (e) {
     add('unhandled rejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
   });
-  window.__BUILD = { stamp: '2026-12-03T23:01:23.282Z', files: '89', kind: 'release' };
+  window.__BUILD = { stamp: '2026-12-04T02:29:44.191Z', files: '89', kind: 'release' };
 })();
 </script>
 <script data-src="00-core.js">
@@ -1425,6 +1425,7 @@ var SLOTS = 1 << 17, MASK = SLOTS - 1, SHIFT = 32 - 17;      // packer's hash ta
 
 /** Escape non-Latin-1 characters as \uXXXX (keeps JSON valid). */
 function toAscii(s) {
+if (!/[^\x00-\xff]/.test(s)) return s;
 return s.replace(/[Ā-￿]/g, function (ch) {
 var h = ch.charCodeAt(0).toString(16);
 return '\\u' + '0000'.slice(h.length) + h;
@@ -1510,7 +1511,7 @@ var pos = 2, buf = 0, nbits = 0, width = 9, count = 0;
 var zl = z.length;
 
 var dPrefix = new Int32Array(LIMIT + 2), dChar = new Uint8Array(LIMIT + 2);
-var out = [], piece = [];
+var out = [], piece = new Uint16Array(8192), pLen = 0;
 var stack = new Uint8Array(LIMIT + 2);
 var prev = -1, prevFirst = 0;
 function read() {
@@ -1540,8 +1541,14 @@ while (cur >= 256) { stack[sp++] = dChar[cur]; cur = dPrefix[cur]; }
 first = cur;
 stack[sp++] = cur;
 produced += sp;
-while (sp > 0) piece.push(stack[--sp]);
-if (piece.length >= 8192) { out.push(String.fromCharCode.apply(null, piece)); piece.length = 0; }
+if (pLen + sp < 8192) {
+while (sp > 0) piece[pLen++] = stack[--sp];
+} else {
+while (sp > 0) {
+piece[pLen++] = stack[--sp];
+if (pLen === 8192) { out.push(String.fromCharCode.apply(null, piece)); pLen = 0; }
+}
+}
 if (prev >= 0) {
 var idx = 256 + c0 - 1;
 dPrefix[idx] = prev;
@@ -1551,7 +1558,7 @@ prev = code;
 prevFirst = first;
 if (256 + count >= LIMIT) { count = 0; width = 9; prev = -1; }
 }
-out.push(String.fromCharCode.apply(null, piece));
+if (pLen > 0) out.push(String.fromCharCode.apply(null, pLen === 8192 ? piece : piece.subarray(0, pLen)));
 return out.join('');
 }
 
@@ -7083,6 +7090,29 @@ c++;
 compCount = c; compDirty = false;
 }
 
+function nextFrom(n, f, salt) {
+var dist = f.dist, d = dist[n];
+if (d === INF) return -2;
+if (d === 0) return -1;
+var b = n * 4, c = 0, o0 = 0, o1 = 0, o2 = 0, m, shut = f.free || !bans ? 0 : 1;
+d--;
+
+m = nNb[b]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 4))) { o0 = 0; c = 1; }
+m = nNb[b + 1]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 8))) { if (c === 0) o0 = 1; else o1 = 1; c++; }
+m = nNb[b + 2]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 1))) { if (c === 0) o0 = 2; else if (c === 1) o1 = 2; else o2 = 2; c++; }
+m = nNb[b + 3]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 2))) { if (c === 0) o0 = 3; else if (c === 1) o1 = 3; else o2 = 3; c++; }
+if (c === 0) return -2;
+if (c <= 1) return o0;
+c = ((salt | 0) >>> 0) % c;
+return c === 0 ? o0 : c === 1 ? o1 : o2;
+}
+function exitsOf(n) {
+var c = 0;
+for (var b = n * 4, d = 0; d < 4; d++) { var m = nNb[b + d]; if (m >= 0 && !(nFlag[m] & QUEUE)) c++; }
+return c;
+}
+var stepOut = { dist: -1, exits: 0, dir: -2 };
+
 var N = G.nav = {
 ARRIVED: -1, NONE: -2,
 
@@ -7124,21 +7154,26 @@ ready();
 var n = nodeAt(x, y, z);
 if (n < 0) return -2;
 var f = field(id, free);
-if (!f) return -2;
-var dist = f.dist, d = dist[n];
-if (d === INF) return -2;
-if (d === 0) return -1;
-var b = n * 4, c = 0, o0 = 0, o1 = 0, o2 = 0, m, shut = f.free || !bans ? 0 : 1;
-d--;
-
-m = nNb[b]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 4))) { o0 = 0; c = 1; }
-m = nNb[b + 1]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 8))) { if (c === 0) o0 = 1; else o1 = 1; c++; }
-m = nNb[b + 2]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 1))) { if (c === 0) o0 = 2; else if (c === 1) o1 = 2; else o2 = 2; c++; }
-m = nNb[b + 3]; if (m >= 0 && dist[m] === d && !(shut && (nBan[m] & 2))) { if (c === 0) o0 = 3; else if (c === 1) o1 = 3; else o2 = 3; c++; }
-if (c === 0) return -2;
-if (c <= 1) return o0;
-c = ((salt | 0) >>> 0) % c;
-return c === 0 ? o0 : c === 1 ? o1 : o2;
+return f ? nextFrom(n, f, salt) : -2;
+},
+/**
+     * Combined dist + exits + next query for a single (id, x, y, z) lookup.
+     * Writes into a reusable scratch object { dist, exits, dir } (dist: -1 when
+     * unreachable; exits: non-queue neighbour count, computed only when dist >= minExits;
+     * dir: same as N.next). Callers must read fields before the next call.
+     */
+stepFor: function (id, x, y, z, salt, free, minExits) {
+ready();
+var n = nodeAt(x, y, z);
+if (n < 0) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+var f = field(id, free);
+if (!f) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+var d = f.dist[n];
+if (d === INF) { stepOut.dist = -1; stepOut.exits = 0; stepOut.dir = -2; return stepOut; }
+stepOut.dist = d;
+stepOut.exits = minExits === undefined || d >= minExits ? exitsOf(n) : 0;
+stepOut.dir = nextFrom(n, f, salt);
+return stepOut;
 },
 /** Steps from path tile (x, y, z) to the target; -1 when unreachable. */
 dist: function (id, x, y, z, free) {
@@ -7150,10 +7185,8 @@ reachable: function (id, x, y, z) { return N.dist(id, x, y, z) >= 0; },
 /** Ways on from path tile (x, y, z): linked neighbours that are not queue lines (3 or 4: the path forks here); 0 off the paths. */
 exits: function (x, y, z) {
 ready();
-var n = nodeAt(x, y, z), c = 0;
-if (n < 0) return 0;
-for (var b = n * 4, d = 0; d < 4; d++) { var m = nNb[b + d]; if (m >= 0 && !(nFlag[m] & QUEUE)) c++; }
-return c;
+var n = nodeAt(x, y, z);
+return n < 0 ? 0 : exitsOf(n);
 },
 
 /**
@@ -7400,15 +7433,18 @@ if (!el) return false;
 w.tx = x; w.ty = y; w.tz = el.z;
 return true;
 },
+/** Apply a direction already returned by G.nav.next / G.nav.stepFor. */
+towardDir: function (w, d) {
+if (d >= 0) return Wk.go(w, d) ? 1 : -1;
+return d === -1 ? 0 : -1;
+},
 /**
      * One step along the flow field of nav target `id`. Returns 1 when a step
      * was started, 0 when the walker stands on the target, -1 when there is
      * no route (or the walker is off the paths). free: no-entry signs do not count (staff).
      */
 toward: function (w, id, salt, free) {
-var d = G.nav.next(id, w.tx, w.ty, w.tz, salt, free);
-if (d >= 0) return Wk.go(w, d) ? 1 : -1;
-return d === -1 ? 0 : -1;
+return Wk.towardDir(w, G.nav.next(id, w.tx, w.ty, w.tz, salt, free));
 },
 /** One random stroll step (G.nav.wander); r: random integer. Returns true when a step was started. */
 stroll: function (w, r, opts) {
@@ -7924,6 +7960,7 @@ function bucket(w) { return w >= THIRSTY ? 0 : w >= WILTED ? 1 : 2; }
 
 
 var tileScore = [], tileValue = [], tileMark = [], integ = [], dirtyAll = true, dirty = null;
+var tileFountain = null, fountainGrid = null, fountainDirty = true;
 var totals = { count: 0, score: 0, value: 0, landmarks: 0 };
 var extraScore = {};          // element type -> fn(el, x, y) -> score (other modules)
 function markDirty(x0, y0, x1, y1) {
@@ -7938,7 +7975,7 @@ if (y1 > dirty.y1) dirty.y1 = y1;
 }
 
 G.events.on('mapChanged', function (e) { var m = e.terrain ? 1 : 0; markDirty(e.x0 - m, e.y0 - m, e.x1 + m, e.y1 + m); });
-G.events.on('mapReset', function () { dirtyAll = true; });
+G.events.on('mapReset', function () { dirtyAll = true; fountainDirty = true; });
 function elementScore(el, x, y) {
 if (isMine(el)) {
 var d = G.content.get('scenery', el.k);
@@ -7953,7 +7990,7 @@ var fn = extraScore[el.t];
 return fn ? +fn(el, x, y) || 0 : 0;
 }
 function recalcTile(x, y) {
-var i = y * M.W + x, l = M.els[i], W = M.W, s = 0, v = 0, mark = 0;
+var i = y * M.W + x, l = M.els[i], W = M.W, s = 0, v = 0, mark = 0, fnt = 0;
 if (M.water[i] > M.base[i]) s = WATER_SCORE;
 else if ((x > 0 && M.water[i - 1] > M.base[i - 1]) || (x < W - 1 && M.water[i + 1] > M.base[i + 1]) ||
 (y > 0 && M.water[i - W] > M.base[i - W]) || (y < M.H - 1 && M.water[i + W] > M.base[i + W])) s = SHORE_SCORE;
@@ -7961,6 +7998,7 @@ if (l) {
 for (var k = 0; k < l.length; k++) {
 var el = l[k];
 s += elementScore(el, x, y);
+if ((el.t === 'scenery' || el.t === 'scenery.big') && String(el.k).indexOf('fountain') === 0) fnt = 1;
 if (M.own[i] === 1 && isMine(el) && !el.n) {
 var d = G.content.get('scenery', el.k);
 if (d) v += el.t === 'scenery.big' ? d.cost / (d.w * d.d) : d.cost;
@@ -7971,6 +8009,22 @@ if (d && d.landmark && !el.ox && !el.oy) mark |= d.landmark;
 tileScore[i] = s;
 tileValue[i] = v;
 tileMark[i] = mark;
+if (tileFountain[i] !== fnt) { tileFountain[i] = fnt; fountainDirty = true; }
+}
+function rebuildFountainGrid(W, H) {
+fountainGrid.fill(0);
+for (var y = 0; y < H; y++) {
+for (var x = 0; x < W; x++) {
+if (!tileFountain[y * W + x]) continue;
+var fy0 = y > 2 ? y - 2 : 0, fy1 = y + 2 < H ? y + 2 : H - 1;
+var fx0 = x > 2 ? x - 2 : 0, fx1 = x + 2 < W ? x + 2 : W - 1;
+for (var fy = fy0; fy <= fy1; fy++) {
+var rowOff = fy * W;
+for (var fx = fx0; fx <= fx1; fx++) fountainGrid[rowOff + fx] = 1;
+}
+}
+}
+fountainDirty = false;
 }
 
 
@@ -7986,6 +8040,9 @@ if (dirtyAll || tileScore.length !== W * H) {
 tileScore = new Array(W * H);
 tileValue = new Array(W * H);
 tileMark = new Array(W * H);
+tileFountain = new Uint8Array(W * H);
+fountainGrid = new Uint8Array(W * H);
+fountainDirty = true;
 integ = new Float64Array(w1 * (H + 1));
 runScore = new Array(H + 1); runValue = new Array(H + 1); runCount = new Array(H + 1); runMarks = new Array(H + 1);
 runScore[0] = 0; runValue[0] = 0; runCount[0] = 0; runMarks[0] = 0;
@@ -7999,6 +8056,7 @@ recalcTile(x, y);
 if (y < from && (!Object.is(s0, tileScore[t]) || !Object.is(v0, tileValue[t]) || m0 !== tileMark[t])) from = y;
 }
 }
+if (fountainDirty) rebuildFountainGrid(W, H);
 if (all) from = 0;
 if (from >= H) { dirty = null; dirtyAll = false; return; }
 var score = runScore[from], value = runValue[from], count = runCount[from], marks = runMarks[from];
@@ -8203,6 +8261,8 @@ return v >= SC.FEEL.lovely ? 2 : v >= SC.FEEL.pleasant ? 1 : 0;
 },
 /** Score of one tile (same scale as scoreAt). */
 tileScore: function (x, y) { refresh(); return M.inBounds(x, y) ? tileScore[y * M.W + x] : 0; },
+/** Is there a fountain scenery element within Chebyshev distance 2 (5x5 grid) of tile (x, y)? */
+fountainNear: function (x, y) { refresh(); return M.inBounds(x, y) ? !!fountainGrid[y * M.W + x] : false; },
 /**
      * Park-wide figures: {count, score, value, landmarks}. score = whole map; count and
      * value (cents, full purchase price) = player-built pieces on owned land;
@@ -8429,6 +8489,7 @@ load: function (state) {
 if (!state.scenery) this.init(state);
 rebuildGardens();
 dirtyAll = true;
+fountainDirty = true;
 },
 
 
@@ -14811,6 +14872,9 @@ var spots = {};              // tile index -> [ride / shop ids whose entrance or
 var attr = [];               // open attractions: [{ride, x, y, see2, flow, ap}] (survey)
 var talk = [];               // the same, the most talked-about first
 var facts = {};              // ride id -> its entry in attr
+var rideKeys = Object.create(null), shopKeys = Object.create(null);
+function rideNavKey(id) { return rideKeys[id] || (rideKeys[id] = 'ride:' + id); }
+function shopNavKey(id) { return shopKeys[id] || (shopKeys[id] = 'shop:' + id); }
 var mapWant = 0.22;          // chance that a guest passing the kiosk takes a park map
 var adRide = 0;              // id of the ride a marketing campaign advertises (0: none)
 var agg = emptyAgg();        // census for the rating providers and the UI
@@ -15223,14 +15287,28 @@ var MAZE_WINDING = 2, MAZE_ODDS = 0.12, MAZE_MAX = 0.35, MAZE_NEAR = 12, MAZE_LO
 /** Does he go astray on this tile, on his way to nav target `key` at tile `to`? (Takes the step when he does.) */
 function astray(g, key, to) {
 if (g.inv.map || !to || (g.sg !== undefined && tickNow - g.sg < SIGN_GUIDE)) return false;
-var d = N.dist(key, g.tx, g.ty, g.tz);
-if (d < MAZE_NEAR || N.exits(g.tx, g.ty, g.tz) < 3) return false;
-var p = (d / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
+var s = N.stepFor(key, g.tx, g.ty, g.tz, g.id, false, MAZE_NEAR);
+if (s.dist < MAZE_NEAR || s.exits < 3) return false;
+var p = (s.dist / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
 if (p <= 0 || !G.rng.chance(Math.min(MAZE_MAX, p))) return false;
 if (!Wk.stroll(g, G.rng.next())) return false;
 g.lo += MAZE_LOST;
 if (g.lo >= LOST) say(g, 'lost');
 return true;
+}
+/** Step toward nav target `key` at `to`, checking astray with a single nav lookup. Returns 2 if astray, else Wk.toward result. */
+function walkToward(g, key, to) {
+if (g.inv.map || !to || (g.sg !== undefined && tickNow - g.sg < SIGN_GUIDE)) return Wk.toward(g, key, g.id);
+var s = N.stepFor(key, g.tx, g.ty, g.tz, g.id, false, MAZE_NEAR);
+if (s.dist >= MAZE_NEAR && s.exits >= 3) {
+var p = (s.dist / Math.max(4, Math.abs(to.x - g.tx) + Math.abs(to.y - g.ty)) - MAZE_WINDING) * MAZE_ODDS;
+if (p > 0 && G.rng.chance(Math.min(MAZE_MAX, p)) && Wk.stroll(g, G.rng.next())) {
+g.lo += MAZE_LOST;
+if (g.lo >= LOST) say(g, 'lost');
+return 2;
+}
+}
+return Wk.towardDir(g, s.dir);
 }
 function noRoute(g) {
 if (!Wk.onPath(g)) { g.s = g.s === ST.LEAVE || g.s === ST.ARRIVE ? g.s : ST.WALK; rescue(g); return; }
@@ -15245,7 +15323,7 @@ g.s = ST.WALK; g.tg = 0;
    * keeps him away. tell: he stands in front of it, and the reason is recorded as a thought.
    * dist: tiles to walk there (choosing from afar). The figures of the ride come from the survey.
    */
-function rate(g, ride, tell, dist, pq) {
+function rate(g, ride, tell, dist, pq, way) {
 var a = facts[ride.id];
 if (!a || !a.rated || !R.canJoin(pq || ride)) return 0;
 var e = a.e, i = a.i, nz = a.nz, v = g.inv.v, id = ride.id;
@@ -15265,7 +15343,8 @@ if (price > value) { if (tell) say(g, 'dear', id); return 0; }
 var line = ride.queue.length, room = a.room;
 if (pq && pq !== ride) { line = pq.queue.length; room = Math.max(1, R.queueCapacity(pq)); }      // (the queue of the station he stands at)
 if (!tell) {
-line += onWay(id);
+var w = way !== undefined ? way : state().way;
+line += (w && w[id]) || 0;
 if (dist > SIGHT) line = Math.max(0, line - (dist - SIGHT) * a.flow);
 if (line >= room) return FULL;
 }
@@ -15279,7 +15358,7 @@ else if (rounds > (2.5 + g.hap / 40) * (a.board ? BOARD_LINE : 1)) { if (tell) {
 var d = 0.35 + (a.tr && e < TRIP ? TRIP : e) / 8, rd = g.rd, times = 0;
 if (i >= g.p0 && i <= g.p1) d += 0.25;
 for (var k = 0; k < rd.length; k++) if (rd[k] === id) times++;
-if (times) d *= Math.pow(AGAIN, times);
+if (times) d *= times < 16 ? AGAIN_POW[times] : Math.pow(AGAIN, times);
 if (rd.length && rd[rd.length - 1] === id) d *= 0.3;
 d *= 1 - 0.12 * Math.min(4, rounds);
 d *= 1 - 0.4 * Math.min(1, line / room);            // a nearly full line may be full on arrival
@@ -15299,6 +15378,8 @@ return d;
 var BOARD_LINE = 1.5, BOARD_WAIT = 1.3;      // a queue-time board: how much longer a line he joins, and how much longer he waits in it
 var ROOFED = 0.4, DRY_DRAW = 0.9;    // exposure up to which a ride counts as under cover; what rain adds to its draw
 var AGAIN = 0.7;             // how much less a ride draws each time the guest has been on it
+var AGAIN_POW = [];
+for (var ai = 0; ai < 16; ai++) AGAIN_POW[ai] = Math.pow(AGAIN, ai);
 var PICKY = 0.42, ITCH = 0.2;        // how good a ride must look to be worth the walk; how far boredom lowers that
 var FULL = -1;               // rate(): he would go, but the line will be full when he gets there
 
@@ -15376,19 +15457,19 @@ for (k = 0; k < GATE_ANY && attr.length > GATE_BEST; k++) learn(g, attr[G.rng.in
    * ride that is new to him, suits him and has room in its line, however far it is.
    */
 function hearOf(g) {
-var step = stepCost(g);
+var step = stepCost(g), way = state().way;
 for (var k = 0; k < talk.length; k++) {
 var a = talk[k], ride = a.ride, id = ride.id;
 if (g.rd.indexOf(id) >= 0 || !suits(g, a)) continue;
 var dx = a.x - g.x, dy = a.y - g.y, d2 = dx * dx + dy * dy;
 if (d2 <= a.see2 || g.kn.indexOf(id) >= 0) continue;         // seen or known, and passed over just now
 var far = Math.sqrt(d2);
-var line = far > HOP_MIN && lines.length ? hopFor(g, a.qx, a.qy, far, id) : null;
-if (rate(g, ride, false, far) - (line ? hopLeft : far) * step <= PICKY - ITCH || N.dist('ride:' + id, g.tx, g.ty, g.tz) < 0) continue;
+var line = far > HOP_MIN && lines.length ? hopFor(g, a.qx, a.qy, far, id, way) : null;
+if (rate(g, ride, false, far, null, way) - (line ? hopLeft : far) * step <= PICKY - ITCH || N.dist(a.navKey, g.tx, g.ty, g.tz) < 0) continue;
 learn(g, id);
 say(g, 'heard', id);
 R.noteInterest(ride, true);
-if (line && N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) >= 0) headFor(g, ride, line.ride, hopIn, hopOut); else headFor(g, ride);
+if (line && N.dist(hopInKey, g.tx, g.ty, g.tz) >= 0) headFor(g, ride, line.ride, hopIn, hopOut); else headFor(g, ride);
 return true;
 }
 return false;
@@ -15408,9 +15489,9 @@ return false;
 var TRIP = 3.2;
 var HOP_MIN = 12, HOP_NEAR = 16, HOP_OFF = 24, HOP_WORTH = 0.9, LINE_MIN = 14;     // tiles
 var HOP_EASE = 0.3;
-var lines = [], hopLeft = 0, hopIn = null, hopOut = null;
-function hopFor(g, tx, ty, far, target) {
-var best = null, bd = far * HOP_WORTH, gx = g.x, gy = g.y;
+var lines = [], hopLeft = 0, hopIn = null, hopInKey = '', hopOut = null;
+function hopFor(g, tx, ty, far, target, way) {
+var best = null, bd = far * HOP_WORTH, gx = g.x, gy = g.y, w = way !== undefined ? way : state().way;
 for (var i = 0; i < lines.length; i++) {
 var a = lines[i], p = a.tp, ride = a.ride, ins = p.ins, outs = p.outs, k, j;
 if (ride.id === target || ride.broken || ride.status !== 'open') continue;
@@ -15422,8 +15503,8 @@ if (d0 > HOP_NEAR || d0 >= bd) continue;
 for (j = 0; j < outs.length; j++) {
 var qo = outs[j], d = d0 + Math.abs(qo.x - tx) + Math.abs(qo.y - ty) + qi.trip[j];
 if (d - d0 - qi.trip[j] > HOP_OFF || d >= bd) continue;
-if (qi.q.queue.length + onWay(qi.q.id) >= qi.room) break;       // (and a place in the line)
-bd = d; best = a; hopIn = qi.q; hopOut = qo.q;
+if (qi.q.queue.length + ((w && w[qi.q.id]) || 0) >= qi.room) break;       // (and a place in the line)
+bd = d; best = a; hopIn = qi.q; hopInKey = qi.navKey; hopOut = qo.q;
 }
 }
 }
@@ -15442,7 +15523,7 @@ if (!gate || !lines.length || g.nau > UNEASY) return false;
 var far = Math.abs(gate.x + 0.5 - g.x) + Math.abs(gate.y + 0.5 - g.y);
 if (far <= HOP_MIN) return false;
 var line = hopFor(g, gate.x + 0.5, gate.y + 0.5, far, 0);
-if (!line || N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) < 0) return false;
+if (!line || N.dist(hopInKey, g.tx, g.ty, g.tz) < 0) return false;
 say(g, 'hopHome', line.ride.id);
 takeLine(g, line.ride, hopIn, hopOut, HOME, '');
 return true;
@@ -15451,12 +15532,12 @@ return true;
 /** Look around (and think of the rides he knows of, or at the park map) for a ride worth the walk. */
 function pickRide(g) {
 if (g.nau > 45 || !attr.length) return false;
-var ad = adRide, v = g.inv.v;
+var ad = adRide, v = g.inv.v, way = state().way;
 
 var map = !!g.inv.map, kn = g.kn, idle = tickNow - g.lf, rng = G.rng;
-var best = null, bs = PICKY - ITCH * Math.min(1, idle / BORED), next = null, ns = bs, full = 0, step = stepCost(g);
+var best = null, bestKey = '', bs = PICKY - ITCH * Math.min(1, idle / BORED), next = null, ns = bs, full = 0, step = stepCost(g);
 var wet = rain > 0.15 && !g.inv.umb, dry = false;       // caught in the rain: anybody can tell him where there is a roof
-var via = null, vi = null, vo = null;
+var via = null, vi = null, viKey = '', vo = null;
 
 
 
@@ -15470,19 +15551,19 @@ roof = true;
 }
 
 if (ride.broken && d2 <= SIGHT * SIGHT && tickNow - g.dg > DISGUST) { g.dg = tickNow; mood(g, -1); say(g, 'rideBroke', ride.id); }
-var far = Math.sqrt(d2), d = rate(g, ride, false, far), line = null;
+var far = Math.sqrt(d2), d = rate(g, ride, false, far, null, way), line = null;
 if (d <= 0) { if (d === FULL && seen) full++; continue; }
 
-if (far > HOP_MIN && lines.length && (line = hopFor(g, a.qx, a.qy, far, ride.id))) far = hopLeft;
+if (far > HOP_MIN && lines.length && (line = hopFor(g, a.qx, a.qy, far, ride.id, way))) far = hopLeft;
 d = d * (0.75 + 0.5 * rng.float()) - far * step;
-if (d > bs) { next = best; ns = bs; bs = d; best = ride; dry = roof; via = line; vi = hopIn; vo = hopOut; } else if (d > ns) { ns = d; next = ride; }
+if (d > bs) { next = best; ns = bs; bs = d; best = ride; bestKey = a.navKey; dry = roof; via = line; vi = hopIn; viKey = hopInKey; vo = hopOut; } else if (d > ns) { ns = d; next = ride; }
 }
-if (best && N.dist('ride:' + best.id, g.tx, g.ty, g.tz) >= 0) {
+if (best && N.dist(bestKey, g.tx, g.ty, g.tz) >= 0) {
 R.noteInterest(best, true);
 if (best.id === ad) say(g, 'advert', best.id);
 else if (dry) say(g, 'shelter', best.id);
 if (next && g.rd.indexOf(next.id) < 0) learn(g, next.id);      // "and that one afterwards"
-if (via && N.dist('ride:' + vi.id, g.tx, g.ty, g.tz) >= 0) { say(g, 'hop', via.ride.id); headFor(g, best, via.ride, vi, vo); }
+if (via && N.dist(viKey, g.tx, g.ty, g.tz) >= 0) { say(g, 'hop', via.ride.id); headFor(g, best, via.ride, vi, vo); }
 else headFor(g, best);
 return true;
 }
@@ -15563,10 +15644,10 @@ if (g.nx) {
 var home = g.nx === HOME, item = g.ni, goal = g.nv === ride.id && !home ? R.get(g.nx) : null, fa = goal ? facts[goal.id] : null;
 drop(g, 'nx'); drop(g, 'nv'); drop(g, 'ni');
 if (home) { count('hops'); count('hopsHome'); g.s = ST.LEAVE; g.tg = 0; g.w = 0; }
-else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist('ride:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
+else if (fa && g.nau <= 45 && rate(g, goal, false, Math.abs(fa.x - g.x) + Math.abs(fa.y - g.y)) > 0 && N.dist(fa.navKey, g.tx, g.ty, g.tz) >= 0) {
 count('hops');
 headFor(g, goal);
-} else if (goal && item && !R.isAttraction(goal) && S.canSell(goal, item) && N.dist('shop:' + goal.id, g.tx, g.ty, g.tz) >= 0) {
+} else if (goal && item && !R.isAttraction(goal) && S.canSell(goal, item) && N.dist(shopNavKey(goal.id), g.tx, g.ty, g.tz) >= 0) {
 count('hops');
 g.s = ST.GOSHOP; g.tg = goal.id; g.it = item; g.t = tickNow;
 }
@@ -15756,12 +15837,12 @@ var shops = S.selling(what), best = null, bestItem = '', bs = 1e9, dear = '', po
 var far = reach || (g.inv.map ? 500 : 48), lvl = what === 'food' ? g.hun : what === 'drink' ? g.thi : 0;
 var via = null, vi = null, vo = null, hop = false;
 for (var k = 0; k < shops.length; k++) {
-var shop = shops[k], d = N.dist('shop:' + shop.id, g.tx, g.ty, g.tz), line = null;
+var shop = shops[k], d = N.dist(shopNavKey(shop.id), g.tx, g.ty, g.tz), line = null;
 if (d < 0) continue;
 
 if (d > HOP_MIN && lines.length) {
 var m = Math.abs(shop.x + 0.5 - g.x) + Math.abs(shop.y + 0.5 - g.y);
-if (m > HOP_MIN && (line = hopFor(g, shop.x + 0.5, shop.y + 0.5, m, 0)) && N.dist('ride:' + hopIn.id, g.tx, g.ty, g.tz) >= 0) d = hopLeft; else line = null;
+if (m > HOP_MIN && (line = hopFor(g, shop.x + 0.5, shop.y + 0.5, m, 0)) && N.dist(hopInKey, g.tx, g.ty, g.tz) >= 0) d = hopLeft; else line = null;
 }
 if (d > far) continue;
 var its = S.itemsOf(shop);
@@ -16032,7 +16113,7 @@ if (ids) return ids;
 var far = [];
 for (var i = 0; i < attr.length; i++) {
 var a = attr[i], dx = a.x - x - 0.5, dy = a.y - y - 0.5, d2 = dx * dx + dy * dy;
-if (d2 > a.see2 && N.dist('ride:' + a.ride.id, x, y, z) >= 0) far.push({ id: a.ride.id, d2: d2 });
+if (d2 > a.see2 && N.dist(a.navKey, x, y, z) >= 0) far.push({ id: a.ride.id, d2: d2 });
 }
 far.sort(function (p, q) { return p.d2 - q.d2 || p.id - q.id; });
 ids = signs[k] = far.slice(0, SIGN_RIDES).map(function (f) { return f.id; });
@@ -16125,7 +16206,8 @@ return;
 case ST.GORIDE:
 ride = R.get(g.tg);
 var pq = ride && g.hi ? plat(g, ride) : ride;            // the platform he boards at
-if (!ride || ride.status !== 'open' || ride.broken || !R.navPoint(pq)) { turnedBack(g, ride); return; }
+var pnp = ride ? R.navPoint(pq) : null;
+if (!ride || ride.status !== 'open' || ride.broken || !pnp) { turnedBack(g, ride); return; }
 if (retch(g)) { learn(g, ride.id); return; }
 onTile(g);
 
@@ -16134,9 +16216,8 @@ if (tickNow >= g.tk) {
 g.tk = tickNow + 56 + ((g.id * 7) & 31);
 if (!g.ni && !g.hm && (g.hun > PRESSING || g.thi > PRESSING || g.bat > PRESSING || g.en < WEARY) && needs(g)) { learn(g, ride.id); return; }
 }
-if (astray(g, 'ride:' + pq.id, R.navPoint(pq))) return;
-r = Wk.toward(g, 'ride:' + pq.id, g.id);
-if (r === 1) return;
+r = walkToward(g, rideNavKey(pq.id), pnp);
+if (r >= 1) return;
 if (r < 0) { noRoute(g); return; }
 
 if (!R.canJoin(pq)) { turnedBack(g, ride); return; }
@@ -16162,7 +16243,7 @@ return;
 case ST.UNQ:
 ride = R.get(g.tg);
 if (ride && g.hi) ride = plat(g, ride);
-if (ride && Wk.toward(g, 'ride:' + ride.id, g.id) === 1) return;
+if (ride && Wk.toward(g, rideNavKey(ride.id), g.id) === 1) return;
 g.s = ST.WALK; g.tg = 0;
 return;
 
@@ -16171,9 +16252,8 @@ shop = R.get(g.tg);
 if (!shop || !S.canSell(shop, g.it)) { g.s = ST.WALK; g.tg = 0; return; }
 if (retch(g)) return;
 onTile(g);
-if (astray(g, 'shop:' + shop.id, S.front(shop))) return;
-r = Wk.toward(g, 'shop:' + shop.id, g.id);
-if (r === 1) return;
+r = walkToward(g, shopNavKey(shop.id), S.front(shop));
+if (r >= 1) return;
 if (r < 0) { noRoute(g); return; }
 if (!buy(g, shop, g.it)) { g.s = ST.WALK; g.tg = 0; }
 return;
@@ -16316,6 +16396,7 @@ else if (fountainNear(tx, ty)) say(g, 'fountain');
 else if (guardNear(g.x, g.y)) say(g, 'guardsSafe');
 }
 function fountainNear(x, y) {
+if (G.scenery && G.scenery.fountainNear) return G.scenery.fountainNear(x, y);
 for (var j = y - FOUNTAIN_R; j <= y + FOUNTAIN_R; j++) for (var i = x - FOUNTAIN_R; i <= x + FOUNTAIN_R; i++) {
 var l = M.inBounds(i, j) ? M.els[j * M.W + i] : null;
 if (l) for (var k = 0; k < l.length; k++) if ((l[k].t === 'scenery' || l[k].t === 'scenery.big') && String(l[k].k).indexOf('fountain') === 0) return true;
@@ -16447,6 +16528,7 @@ if (ride.status !== 'open') continue;
 p = R.navPoint(ride);
 if (p) { attr.push(facts[ride.id] = look(ride)); if (facts[ride.id].tp) lines.push(facts[ride.id]); }
 } else if (S.isShop(ride) && ride.status === 'open') {
+shopNavKey(ride.id);
 var f = S.front(ride);
 if (f.connected) {
 p = f;
@@ -16470,7 +16552,7 @@ function packSurvey() {
 var a = [];
 for (var i = 0; i < attr.length; i++) {
 var f = attr[i], o = {};
-for (var k in f) o[k] = f[k];
+for (var k in f) if (k !== 'navKey') o[k] = f[k];
 o.ride = f.ride.id;
 if (f.tp) {
 o.tp = {
@@ -16493,9 +16575,10 @@ var o = sv.a[i], f = {}, ride = R.get(o.ride);
 if (!ride) return false;
 for (k in o) f[k] = o[k];
 f.ride = ride;
+f.navKey = rideNavKey(ride.id);
 if (o.tp) {
 var ins = [], outs = [];
-for (k = 0; k < o.tp.ins.length; k++) { var e = o.tp.ins[k], q = R.get(e.q); if (!q) return false; ins.push({ q: q, x: e.x, y: e.y, room: e.room, trip: e.trip.slice() }); }
+for (k = 0; k < o.tp.ins.length; k++) { var e = o.tp.ins[k], q = R.get(e.q); if (!q) return false; ins.push({ q: q, navKey: rideNavKey(q.id), x: e.x, y: e.y, room: e.room, trip: e.trip.slice() }); }
 for (k = 0; k < o.tp.outs.length; k++) { var u = o.tp.outs[k], qo = R.get(u.q); if (!qo) return false; outs.push({ q: qo, x: u.x, y: u.y }); }
 f.tp = { ins: ins, outs: outs };
 }
@@ -16535,7 +16618,7 @@ if (transport && en && xt && R.lineLength(ride) >= LINE_MIN) {
 tp = { ins: [], outs: [] };
 for (var ps = R.platforms(ride), k = 0; k < ps.length; k++) {
 var q = ps[k], qn = q === ride ? np : R.navPoint(q);
-if (q.entrance) tp.ins.push({ q: q, x: qn ? qn.x + 0.5 : q.entrance.x + 0.5, y: qn ? qn.y + 0.5 : q.entrance.y + 0.5, room: Math.max(1, R.queueCapacity(q)), trip: [] });
+if (q.entrance) tp.ins.push({ q: q, navKey: rideNavKey(q.id), x: qn ? qn.x + 0.5 : q.entrance.x + 0.5, y: qn ? qn.y + 0.5 : q.entrance.y + 0.5, room: Math.max(1, R.queueCapacity(q)), trip: [] });
 if (q.exit) tp.outs.push({ q: q, x: q.exit.x + 0.5, y: q.exit.y + 0.5 });
 }
 
@@ -16546,7 +16629,7 @@ tp.ins[k].trip.push(tt > 0 ? HOP_EASE * tt / PACE : 6);
 }
 }
 return {
-ride: ride, x: ride.x + ride.w / 2, y: ride.y + ride.h / 2, see2: see * see, rated: !!ride.ratings,
+ride: ride, navKey: rideNavKey(ride.id), x: ride.x + ride.w / 2, y: ride.y + ride.h / 2, see2: see * see, rated: !!ride.ratings,
 board: !!np && R.hasQueue(ride) && P.hasItem(np.x, np.y, np.z, 'board'),
 e: e, i: rt.intensity, nz: rt.nausea, price: R.priceOf(ride), value: value, dry: dry, tr: transport, tp: tp,
 qx: np ? np.x + 0.5 : ride.x + ride.w / 2, qy: np ? np.y + 0.5 : ride.y + ride.h / 2,        // where its queue line begins
@@ -16942,7 +17025,7 @@ if (list[i].dt === undefined) list[i].dt = 0;         // ... from before dirt wa
 list[i] = adopt(list[i]);
 byId[list[i].id] = list[i];
 }
-crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; stale = true; anyGone = false;
+crowd = null; angry = null; spots = {}; attr = []; talk = []; facts = {}; rideKeys = Object.create(null); shopKeys = Object.create(null); stale = true; anyGone = false;
 if (state.guests.sv && !unpackSurvey(state.guests.sv)) delete state.guests.sv;     // (stale stays true: surveyed on the next tick)
 var cr = state.guests.cr, cells = M.W * M.H;
 if (cr && cr.length) {                  // the crowd grids of the last census
@@ -23078,34 +23161,56 @@ return atlases[id] || (atlases[id] = { k: k, pages: [], live: [], bytes: 0, used
 }
 
 function alloc(at, w, h, from) {
-var hh = (h + 7) & ~7, p, s, n, m, best = null;
-for (n = from || 0; n < at.pages.length; n++) {
-p = at.pages[n];
-for (m = 0; m < p.shelves.length; m++) {
-s = p.shelves[m];
-if (s.h >= hh && s.h <= hh + 8 && s.x + w <= PAGE && (!best || s.h < best.s.h)) best = { p: p, s: s };
+var hh = (h + 7) & ~7, b = hh >> 3, pages = at.pages, start = from || 0;
+var p, s, n, m, list, bestP = null, bestS = null;
+find: for (n = start; n < pages.length; n++) {
+p = pages[n];
+list = p.byH[b];
+if (list) {
+for (m = 0; m < list.length; m++) {
+s = list[m];
+if (s.x + w <= PAGE) { bestP = p; bestS = s; break find; }
 }
 }
-if (!best) {
-for (n = from || 0; n < at.pages.length && !best; n++) {
-p = at.pages[n];
-if (p.y + hh <= PAGE) { s = { y: p.y, h: hh, x: 0 }; p.shelves.push(s); p.y += hh; best = { p: p, s: s }; }
+if (!bestS) {
+list = p.byH[b + 1];
+if (list) {
+for (m = 0; m < list.length; m++) {
+s = list[m];
+if (s.x + w <= PAGE) { bestP = p; bestS = s; break; }
 }
 }
-if (!best) {
+}
+}
+if (!bestS) {
+for (n = start; n < pages.length; n++) {
+p = pages[n];
+if (p.y + hh <= PAGE) {
+s = { y: p.y, x: 0 };
+(p.byH[b] || (p.byH[b] = [])).push(s);
+p.y += hh;
+bestP = p; bestS = s;
+break;
+}
+}
+}
+if (!bestS) {
 makeRoom(PAGE * PAGE * 4, at);
 var cv = spare.pop(), ctx;
 if (cv) { ctx = cv.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, PAGE, PAGE); }
 else { cv = makeCanvas(PAGE, PAGE); ctx = cv.getContext('2d'); }
-p = { cv: cv, ctx: ctx, shelves: [{ y: 0, h: hh, x: 0 }], y: hh };
+s = { y: 0, x: 0 };
+var byH = [];
+byH[b] = [s];
+p = { cv: cv, ctx: ctx, byH: byH, y: hh };
 at.pages.push(p);
 at.bytes += PAGE * PAGE * 4;
 totalBytes += PAGE * PAGE * 4;
-best = { p: p, s: p.shelves[0] };
+bestP = p; bestS = s;
 }
-var x = best.s.x;
-best.s.x += w;
-return { cv: best.p.cv, ctx: best.p.ctx, x: x, y: best.s.y };
+var x = bestS.x;
+bestS.x += w;
+return { cv: bestP.cv, ctx: bestP.ctx, x: x, y: bestS.y };
 }
 
 
@@ -23152,16 +23257,18 @@ if (totalBytes + need > budget && forAt.bytes && frameNo - forAt.packedAt > 600)
 
 var PACK_GAP = 20, PACK_MAX = 2400, HOT = 2, WARM = 600, COLD = 1800, MOVE_SHARE = 0.35;
 
+var spreadStamp = 0;
 function spread(at) {
-var live = at.live, area = 0, seen = [], n, s, hh;
+var live = at.live, area = 0, on = 0, stamp = ++spreadStamp, cut = frameNo - HOT, n, s, img;
 for (n = 0; n < live.length; n++) {
 s = live[n];
-if (s.big || frameNo - s.used > HOT || !s.img) continue;
-hh = (s.sh + 7) & ~7;
-area += s.sw * hh;
-if (seen.indexOf(s.img) < 0) seen.push(s.img);
+if (s.used < cut || s.big) continue;
+img = s.img;
+if (!img) continue;
+area += s.sw * ((s.sh + 7) & ~7);
+if (img._sp !== stamp) { img._sp = stamp; on++; }
 }
-return { on: seen.length, need: Math.max(1, Math.ceil(area / (PAGE * PAGE * 0.8))) };
+return { on: on, need: Math.max(1, Math.ceil(area / (PAGE * PAGE * 0.8))) };
 }
 
 
@@ -23232,7 +23339,8 @@ var made = at.made - at.madeAt;
 at.madeAt = at.made;
 
 
-if (made >= 24) { at.gap = PACK_GAP; at.quiet = 0; continue; }
+
+if (made >= 24) { if (made >= 128) at.gap = PACK_GAP; at.quiet = 0; continue; }
 at.quiet++;
 if (at.quiet < 4 || frameNo - at.packedAt < at.gap || (frameNo & 3)) continue;
 var sp = spread(at);
@@ -23889,12 +23997,60 @@ R.registerElementDrawer = function (type, def) {
 drawers[type] = typeof def === 'function' ? { draw: def } : def;
 floorDrawers = 0;
 for (var t in drawers) if (drawers[t].floor) floorDrawers++;
+tileFlags = null;
+elevatedFloorCount = 0;
 };
 var floorDrawers = 0;
 
 function groundFloor(dr, el, x, y) {
 if (dr.floor === true) return el.z <= M.maxZ(x, y) && el.top > M.base[y * M.W + x];
 return !!dr.floor(el, x, y);
+}
+
+var tileFlags = null, elevatedFloorCount = 0;
+function computeTileFlag(x, y) {
+var l = M.els[y * M.W + x], f = 0;
+if (l && floorDrawers) {
+for (var k = 0; k < l.length; k++) {
+var el = l[k], dr = drawers[el.t];
+if (!dr || !dr.floor) continue;
+f |= groundFloor(dr, el, x, y) ? 1 : 2;
+if (f === 3) break;
+}
+}
+return f;
+}
+function updateTileFlag(x, y) {
+var i = y * M.W + x, oldF = tileFlags[i], newF = computeTileFlag(x, y);
+if (oldF !== newF) {
+tileFlags[i] = newF;
+if ((oldF & 2) !== (newF & 2)) elevatedFloorCount += (newF & 2) ? 1 : -1;
+}
+}
+function rebuildTileFlags() {
+var W = M.W, H = M.H, n = W * H;
+tileFlags = new Uint8Array(n);
+elevatedFloorCount = 0;
+if (!floorDrawers) return;
+for (var y = 0; y < H; y++) {
+for (var x = 0; x < W; x++) {
+var f = computeTileFlag(x, y);
+if (f) {
+tileFlags[y * W + x] = f;
+if (f & 2) elevatedFloorCount++;
+}
+}
+}
+}
+function tileFlagsChanged(x0, y0, x1, y1) {
+if (!tileFlags || tileFlags.length !== M.W * M.H) { tileFlags = null; elevatedFloorCount = 0; return; }
+if (x0 === undefined) { rebuildTileFlags(); return; }
+var W = M.W, H = M.H;
+x0 = Math.max(0, x0 | 0); y0 = Math.max(0, y0 | 0);
+x1 = Math.min(W - 1, x1 | 0); y1 = Math.min(H - 1, y1 | 0);
+for (var y = y0; y <= y1; y++) {
+for (var x = x0; x <= x1; x++) updateTileFlag(x, y);
+}
 }
 var providers = [];
 /**
@@ -24892,8 +25048,15 @@ if (c) c.dirty = true;
 G.events.on('mapChanged', function (e) {
 if (e.terrain) terrainChanged(e.x0, e.y0, e.x1, e.y1);
 worldMarksChanged(e.x0, e.y0, e.x1, e.y1);
+tileFlagsChanged(e.x0, e.y0, e.x1, e.y1);
 });
-G.events.on('mapReset', function () { resetTerrain(); worldMarks = null; });
+G.events.on('mapReset', function () {
+resetTerrain();
+worldMarks = null;
+if (M.W && M.H) rebuildTileFlags();
+else { tileFlags = null; elevatedFloorCount = 0; }
+pkTileA.length = 0;
+});
 
 
 
@@ -25088,6 +25251,7 @@ this.stamp = 0;
 this.cacheId = '';
 this.cellStamp = 0;
 this.curAlpha = 1;
+this._skyGrad = null; this._skyCh = 0; this._skyTop = ''; this._skyBot = '';
 this.resize();
 }
 var P = View.prototype;
@@ -25256,6 +25420,8 @@ this.eClip[n] = 0;
 this.eSpr[n] = spr; this.eFn[n] = fn; this.eData[n] = data; this.eKind[n] = kind; this.eId[n] = id;
 this._link(n, y * W + x, key);
 if (!floorDrawers) return;
+if (!tileFlags || tileFlags.length !== W * M.H) rebuildTileFlags();
+if (!elevatedFloorCount) return;
 
 
 
@@ -25265,10 +25431,15 @@ var fa = su - Math.floor(su), fb = sv - Math.floor(sv), r = this.gR >= 0 ? this.
 if (r > 0.5) r = 0.5;
 var nearE = fa > 1 - r, nearS = fb > 1 - r;
 if (nearE || nearS) {
-var dE = (rot + 1) & 3, dS = (rot + 2) & 3;
-if (nearE) this._strip(n, x + DX[dE], y + DY[dE], sz, key);
-if (nearS) this._strip(n, x + DX[dS], y + DY[dS], sz, key);
-if (nearE && nearS) this._strip(n, x + DX[dE] + DX[dS], y + DY[dE] + DY[dS], sz, key);
+var dE = (rot + 1) & 3, dS = (rot + 2) & 3, H = M.H, tf = tileFlags;
+var ex = x + DX[dE], ey = y + DY[dE];
+if (nearE && ex >= 0 && ey >= 0 && ex < W && ey < H && (tf[ey * W + ex] & 2)) this._strip(n, ex, ey, sz, key);
+var sx2 = x + DX[dS], sy2 = y + DY[dS];
+if (nearS && sx2 >= 0 && sy2 >= 0 && sx2 < W && sy2 < H && (tf[sy2 * W + sx2] & 2)) this._strip(n, sx2, sy2, sz, key);
+if (nearE && nearS) {
+var cx = ex + DX[dS], cy = ey + DY[dS];
+if (cx >= 0 && cy >= 0 && cx < W && cy < H && (tf[cy * W + cx] & 2)) this._strip(n, cx, cy, sz, key);
+}
 }
 };
 P._strip = function (n, bx, by, sz, key) {
@@ -25755,10 +25926,17 @@ G.sprites.touch(k);
 
 ctx.setTransform(1, 0, 0, 1, 0, 0);
 ctx.globalAlpha = 1;
-var bg = ctx.createLinearGradient(0, 0, 0, ch), sky = G.skins.resolve('terrain', 'background');
+var sky = G.skins.resolve('terrain', 'background');
+if (!this._skyGrad || this._skyCh !== ch || this._skyTop !== sky.top || this._skyBot !== sky.bottom) {
+var bg = ctx.createLinearGradient(0, 0, 0, ch);
 bg.addColorStop(0, sky.top);
 bg.addColorStop(1, sky.bottom);
-ctx.fillStyle = bg;
+this._skyGrad = bg;
+this._skyCh = ch;
+this._skyTop = sky.top;
+this._skyBot = sky.bottom;
+}
+ctx.fillStyle = this._skyGrad;
 ctx.fillRect(0, 0, cw, ch);
 
 
@@ -25885,6 +26063,7 @@ var zMargin = (M.maxTop + 8) * 8;
 this.vx0 = Lx0 - 64; this.vx1 = Lx1 + 64; this.vy0 = Ly0 - 40; this.vy1 = Ly1 + zMargin;
 
 
+if (floorDrawers && (!tileFlags || tileFlags.length !== n)) rebuildTileFlags();
 if (this.head.length !== n) {
 this.head = new Int32Array(n); this.hStamp = new Int32Array(n);
 this.stamp = 0;
@@ -25916,6 +26095,7 @@ var marks = R.fence.show ? worldMarks : null;
 
 if (floorDrawers) {
 floorPass = 1;
+var tf = tileFlags;
 for (d = dmin; d <= dmax; d++) {
 tu0 = Math.ceil((cmin + d) / 2); tu1 = Math.floor((cmax + d) / 2);
 for (tu = tu0; tu <= tu1; tu++) {
@@ -25923,8 +26103,10 @@ tv = d - tu;
 if (rot === 0) { x = tu; y = tv; } else if (rot === 1) { x = -tv - 1; y = tu; }
 else if (rot === 2) { x = -tu - 1; y = -tv - 1; } else { x = tv; y = -tu - 1; }
 if (x < 0 || y < 0 || x >= W || y >= H) continue;
-i = y * W + x; l = els[i]; gl = gm ? gm.get(i) : undefined;
-if (!l && !gl) continue;
+i = y * W + x; gl = gm ? gm.get(i) : undefined;
+var hasFloor = tf[i] & 1;
+if (!hasFloor && !gl) continue;
+l = hasFloor ? els[i] : null;
 collectFloors(l, gl, x, y);
 if (!opN) continue;
 stats.els += opN;
@@ -26302,6 +26484,7 @@ return vl;
 var pickCv = null, pickCtx = null, PICK_N = 64;
 var pkKind = new Int32Array(PICK_N), pkArg = new Array(PICK_N), pkTarget = new Array(PICK_N), pkX = new Int32Array(PICK_N), pkY = new Int32Array(PICK_N);
 var pkAx = new Float64Array(PICK_N), pkCy = new Float64Array(PICK_N), pkMask = new Array(PICK_N);
+var pkTileK = [], pkTileA = [];
 /**
    * Topmost thing under a canvas position (CSS px): an entity, an element or
    * the terrain. Uses the entity buckets of the last drawn frame, and sees
@@ -26326,7 +26509,9 @@ var rg = mapRange(rot);
 var cmin = Math.max(rg.c0, Math.floor(lx / 32) - 3), cmax = Math.min(rg.c1, Math.ceil(lx / 32) + 3);
 var dmin = Math.max(rg.d0, Math.floor((ly - 48) / 16) - 1), dmax = Math.min(rg.d1, Math.ceil((ly + (M.maxTop + 8) * 8) / 16));
 if (tile) dmin = Math.max(dmin, R.tileDepth(tile.x, tile.y, rot) - 1);
-var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0;
+var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0, invK = 1 / k;
+if (floorDrawers && (!tileFlags || tileFlags.length !== W * H)) rebuildTileFlags();
+var tf = tileFlags;
 var cl = opt.underground ? null : cliffInfo(rot), lists = cl && cl.count ? cl.lists : null;
 
 function test() {
@@ -26366,7 +26551,7 @@ else if (rot === 2) { x = -tu - 1; y = -tv - 1; } else { x = tv; y = -tu - 1; }
 if (x < 0 || y < 0 || x >= W || y >= H) continue;
 var i = y * W + x, l = o.elements === false ? null : els[i];
 if (pass === 1) {
-if (!l) continue;
+if (!l || !(tf[i] & 1)) continue;
 collectFloors(l, null, x, y);
 } else {
 var eh = o.entities !== false && this.hStamp[i] === stamp && this.hStamp.length === W * H ? this.head[i] : -1;
@@ -26377,11 +26562,18 @@ if (!opN) continue;
 var ax = (tu - tv) * 32, cy = d * 16 + 16, nOps = opN;
 var mask = lists ? (lists[i] !== undefined ? lists[i] : buildMask(cl, rot, x, y)) : null;
 
-var kinds = opK.slice(0, nOps), args = opA.slice(0, nOps);
+for (var c = 0; c < nOps; c++) { pkTileK[c] = opK[c]; pkTileA[c] = opA[c]; }
 for (var q = nOps - 1; q >= 0; q--) {
-var kind = kinds[q], a = args[q], target, dr;
+var kind = pkTileK[q], a = pkTileA[q], target, dr;
+pkTileA[q] = null;
 if (kind === 2) {
 if (!this.eKind[a]) continue;
+var spr = this.eSpr[a];
+if (spr && spr.w > 0 && spr.h > 0 && typeof spr.ax === 'number' && typeof spr.ay === 'number') {
+var sx0 = Math.round(this.eLx[a] * k) / k - spr.ax;
+var sy0 = Math.round(this.eLy[a] * k) / k - spr.ay;
+if (lx + invK <= sx0 || lx >= sx0 + spr.w || ly + invK <= sy0 || ly >= sy0 + spr.h) continue;
+}
 target = { type: 'entity', kind: this.eKind[a], id: this.eId[a], tile: tile };
 } else {
 dr = drawers[a.t];
@@ -36550,14 +36742,30 @@ art.draw(G, art.pose(RR, ph, e), RR, [o.c0, o.c1, o.c2], e);
 const OP = { BEGIN: 1, CLOSE: 2, MOVE: 3, LINE: 4, QUAD: 5, BEZ: 6, ARC: 7, ELL: 8, RECT: 9, FILL: 10, STROKE: 11, FRECT: 12, SRECT: 13,
 SAVE: 14, RESTORE: 15, TRANSLATE: 16, ROTATE: 17, SCALE: 18, TRANSFORM: 19, FTEXT: 20, STEXT: 21, SET: 22, DASH: 23, IMAGE: 24, RIDER: 25 };
 const measure = (() => { let c = null; return (font, str) => { if (!c) c = document.createElement('canvas').getContext('2d'); c.font = font; return c.measureText(str); }; })();
+const ST_KEYS = ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
+'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled'];
+function makeState() {
+return {
+fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1,
+font: '', textAlign: 'start', textBaseline: 'alphabetic', lineJoin: 'miter', lineCap: 'butt',
+globalCompositeOperation: 'source-over', miterLimit: 10, lineDashOffset: 0, imageSmoothingEnabled: true,
+free: 0,
+};
+}
+function copyState(dst, src) {
+dst.fillStyle = src.fillStyle; dst.strokeStyle = src.strokeStyle; dst.lineWidth = src.lineWidth; dst.globalAlpha = src.globalAlpha;
+dst.font = src.font; dst.textAlign = src.textAlign; dst.textBaseline = src.textBaseline; dst.lineJoin = src.lineJoin; dst.lineCap = src.lineCap;
+dst.globalCompositeOperation = src.globalCompositeOperation; dst.miterLimit = src.miterLimit; dst.lineDashOffset = src.lineDashOffset;
+dst.imageSmoothingEnabled = src.imageSmoothingEnabled;
+}
 class Rec {
 constructor() {
-this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
+this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = makeState(); this.stack = []; this.sp = 0; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
 this.y0 = 0; this.y1 = 0; this.rot = 0; this.box = null; this.unb = 0;
 }
 
 begin(real, into, rot) {
-this.real = real; this.stack.length = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
+this.real = real; this.sp = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
 this.box = into && into.box ? into.box : [0, 0, 0, 0];
 this.box[0] = this.box[2] = 1e9; this.box[1] = this.box[3] = -1e9;
 if (into && into.ops) { this.ops = into.ops; this.objs = into.objs; this.span = into.span; this.ops.length = this.objs.length = this.span.length = 0; }
@@ -36613,8 +36821,22 @@ this.close_(); const lw = this.st.lineWidth || 1; this.span.push(this.ops.length
 const r = this.reach_();
 this.box_(Math.min(x, x + w) - r, Math.max(x, x + w) + r, Math.min(y, y + h) - r, Math.max(y, y + h) + r);
 }
-save() { this.stack.push([Object.assign({}, this.st), this.free]); this.ops.push(OP.SAVE); }
-restore() { const t = this.stack.pop(); if (t) { this.st = t[0]; this.free = t[1]; } this.ops.push(OP.RESTORE); }
+save() {
+let s = this.stack[this.sp];
+if (!s) s = this.stack[this.sp] = makeState();
+copyState(s, this.st);
+s.free = this.free;
+this.sp++;
+this.ops.push(OP.SAVE);
+}
+restore() {
+if (this.sp > 0) {
+const s = this.stack[--this.sp];
+copyState(this.st, s);
+this.free = s.free;
+}
+this.ops.push(OP.RESTORE);
+}
 translate(x, y) { this.free = 1; this.ops.push(OP.TRANSLATE, x, y); }
 rotate(a) { this.free = 1; this.ops.push(OP.ROTATE, a); }
 scale(x, y) { this.free = 1; this.ops.push(OP.SCALE, x, y); }
@@ -36624,13 +36846,16 @@ fillText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length,
 strokeText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
 measureText(t) { return measure(this.st.font, t); }
 setLineDash(d) { this.ops.push(OP.DASH, this.objs.length); this.objs.push(d.slice()); }
-drawImage() {
+drawImage(img, a, b, c, d, e, f, g, h) {
 this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length);
-const a = Array.prototype.slice.call(arguments), n = a.length;
-this.objs.push(a);
+const n = arguments.length;
+let args, x, y, w, h2;
 
-const x = n >= 9 ? a[5] : a[1], y = n >= 9 ? a[6] : a[2], w = n >= 9 ? a[7] : n >= 5 ? a[3] : (a[0] && a[0].width) || 0, h = n >= 9 ? a[8] : n >= 5 ? a[4] : (a[0] && a[0].height) || 0;
-this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+if (n >= 9) { args = [img, a, b, c, d, e, f, g, h]; x = e; y = f; w = g; h2 = h; }
+else if (n >= 5) { args = [img, a, b, c, d]; x = a; y = b; w = c; h2 = d; }
+else { args = [img, a, b]; x = a; y = b; w = (img && img.width) || 0; h2 = (img && img.height) || 0; }
+this.objs.push(args);
+this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h2) - 1, Math.max(y, y + h2) + 1);
 }
 getTransform() { return this.real.getTransform(); }
 createLinearGradient(a, b, c, d) { return this.real.createLinearGradient(a, b, c, d); }
@@ -36642,18 +36867,35 @@ const sx = I.sx(x, y, this.rot), sy = I.sy(x, y, z, this.rot);
 this.box_(sx - 12, sx + 12, sy - 26, sy + 12);
 }
 }
-for (const k of ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
-'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled']) {
+for (const k of ST_KEYS) {
 Object.defineProperty(Rec.prototype, k, { get() { return this.st[k]; }, set(v) { this.set_(k, v); } });
 }
 
-const KEEP = new Set([OP.SET, OP.SAVE, OP.RESTORE, OP.TRANSLATE, OP.ROTATE, OP.SCALE, OP.TRANSFORM, OP.DASH, OP.RIDER]);
-const LEN = { [OP.BEGIN]: 1, [OP.CLOSE]: 1, [OP.MOVE]: 3, [OP.LINE]: 3, [OP.QUAD]: 5, [OP.BEZ]: 7, [OP.ARC]: 7, [OP.ELL]: 9, [OP.RECT]: 5,
-[OP.FILL]: 1, [OP.STROKE]: 1, [OP.FRECT]: 5, [OP.SRECT]: 5, [OP.FTEXT]: 4, [OP.STEXT]: 4, [OP.IMAGE]: 2 };
+const KEEP_LUT = new Uint8Array(26);
+KEEP_LUT[OP.SET] = KEEP_LUT[OP.SAVE] = KEEP_LUT[OP.RESTORE] = KEEP_LUT[OP.TRANSLATE] = KEEP_LUT[OP.ROTATE] =
+KEEP_LUT[OP.SCALE] = KEEP_LUT[OP.TRANSFORM] = KEEP_LUT[OP.DASH] = KEEP_LUT[OP.RIDER] = 1;
+const LEN = new Uint8Array(26);
+LEN[OP.BEGIN] = LEN[OP.CLOSE] = LEN[OP.FILL] = LEN[OP.STROKE] = 1;
+LEN[OP.IMAGE] = 2;
+LEN[OP.MOVE] = LEN[OP.LINE] = 3;
+LEN[OP.FTEXT] = LEN[OP.STEXT] = 4;
+LEN[OP.QUAD] = LEN[OP.RECT] = LEN[OP.FRECT] = LEN[OP.SRECT] = 5;
+LEN[OP.BEZ] = LEN[OP.ARC] = 7;
+LEN[OP.ELL] = 9;
 
 
 
-const pend = {}, app = {}, dirty = [];
+const pend = {
+fillStyle: undefined, strokeStyle: undefined, lineWidth: undefined, globalAlpha: undefined,
+font: undefined, textAlign: undefined, textBaseline: undefined, lineJoin: undefined, lineCap: undefined,
+globalCompositeOperation: undefined, miterLimit: undefined, lineDashOffset: undefined, imageSmoothingEnabled: undefined,
+};
+const app = {
+fillStyle: undefined, strokeStyle: undefined, lineWidth: undefined, globalAlpha: undefined,
+font: undefined, textAlign: undefined, textBaseline: undefined, lineJoin: undefined, lineCap: undefined,
+globalCompositeOperation: undefined, miterLimit: undefined, lineDashOffset: undefined, imageSmoothingEnabled: undefined,
+};
+const dirty = [];
 function flush(c) {
 for (let j = 0; j < dirty.length; j++) {
 const k = dirty[j], v = pend[k];
@@ -36661,7 +36903,11 @@ if (app[k] !== v) { c[k] = v; app[k] = v; }
 }
 dirty.length = 0;
 }
-function forget() { for (const k in app) delete app[k]; }
+function forget() {
+app.fillStyle = app.strokeStyle = app.lineWidth = app.globalAlpha =
+app.font = app.textAlign = app.textBaseline = app.lineJoin = app.lineCap =
+app.globalCompositeOperation = app.miterLimit = app.lineDashOffset = app.imageSmoothingEnabled = undefined;
+}
 function replay(rec, ops, objs, p, span) {
 const c = p.ctx, GF = GM.rides && GM.rides.gfx, strip = GF && GF.strip ? GF.strip() : null;
 let si = 0, skipTo = -1;
@@ -36673,8 +36919,9 @@ const x0 = span[si + 1], x1 = span[si + 2];
 si += 3;
 skipTo = x1 < strip.a || x0 > strip.b ? (si < span.length ? span[si] : ops.length) : -1;
 }
-if (skipTo > i && !KEEP.has(ops[i])) { i += LEN[ops[i]]; continue; }
-switch (ops[i]) {
+const op = ops[i];
+if (skipTo > i && !KEEP_LUT[op]) { i += LEN[op]; continue; }
+switch (op) {
 case OP.BEGIN: c.beginPath(); i += 1; break;
 case OP.CLOSE: c.closePath(); i += 1; break;
 case OP.MOVE: c.moveTo(ops[i + 1], ops[i + 2]); i += 3; break;
@@ -36696,15 +36943,22 @@ case OP.SCALE: c.scale(ops[i + 1], ops[i + 2]); i += 3; break;
 case OP.TRANSFORM: c.transform(ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4], ops[i + 5], ops[i + 6]); i += 7; break;
 case OP.FTEXT: if (dirty.length) flush(c); c.fillText(objs[ops[i + 1]], ops[i + 2], ops[i + 3]); i += 4; break;
 case OP.STEXT: if (dirty.length) flush(c); c.strokeText(objs[ops[i + 1]], ops[i + 2], ops[i + 3]); i += 4; break;
-case OP.SET: { const k = objs[ops[i + 1]]; if (pend[k] !== objs[ops[i + 2]] || app[k] !== pend[k]) { pend[k] = objs[ops[i + 2]]; dirty.push(k); } i += 3; break; }
+case OP.SET: { const k = objs[ops[i + 1]], v = objs[ops[i + 2]]; if (pend[k] !== v || app[k] !== v) { pend[k] = v; dirty.push(k); } i += 3; break; }
 case OP.DASH: c.setLineDash(objs[ops[i + 1]]); i += 2; break;
-case OP.IMAGE: if (dirty.length) flush(c); c.drawImage.apply(c, objs[ops[i + 1]]); i += 2; break;
+case OP.IMAGE: {
+if (dirty.length) flush(c);
+const a = objs[ops[i + 1]], n = a.length;
+if (n === 9) c.drawImage(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+else if (n === 5) c.drawImage(a[0], a[1], a[2], a[3], a[4]);
+else c.drawImage(a[0], a[1], a[2]);
+i += 2; break;
+}
 case OP.RIDER:
 if (dirty.length) flush(c);
 if (GF) GF.rider(p, ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4], !!ops[i + 5], ops[i + 6] < 0 ? undefined : ops[i + 6], ops[i + 7], ops[i + 8]);
 forget();
 i += 9; break;
-default: throw new Error('classic rides: bad record op ' + ops[i]);
+default: throw new Error('classic rides: bad record op ' + op);
 }
 }
 if (dirty.length) flush(c);
@@ -36763,12 +37017,21 @@ GM.events.on('mapReset', () => { for (const Y of LAYERS) layerFree(Y); });
 GM.events.on('skinChanged', () => { for (const Y of LAYERS) layerFree(Y); });
 function layer(L, p, m) {
 const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null, ctx = p.ctx;
-if (!C.rideLayer || !view || ctx !== view.ctx || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
-ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over' || !GM.gfx || !GM.gfx.makeCanvas) return false;
+if (!C.rideLayer || !view || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
+ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over') return false;
 const b = L.box;
 if (!(b[0] < b[1] && b[2] < b[3])) return true;
-
 let Y = L.lay;
+if (ctx !== view.ctx) {
+if (!Y || !Y.cv || Y.ver !== L.ver || Y.dirty || !L.m || m.a !== L.m.a || m.d !== L.m.d || m.a !== Y.ma || m.d !== Y.md) return false;
+const s = GF.strip();
+const u0 = Math.max(0, Math.floor(Y.ma * s.a + Y.me) - Y.X0), u1 = Math.min(Y.w, Math.ceil(Y.ma * s.b + Y.me) - Y.X0);
+if (u1 > u0) ctx.drawImage(Y.cv, u0, 0, u1 - u0, Y.h, (Y.X0 + u0 - Y.me) / Y.ma, (Y.Y0 - Y.mf) / Y.md, (u1 - u0) / Y.ma, Y.h / Y.md);
+layerStats.drawn++;
+return true;
+}
+if (!GM.gfx || !GM.gfx.makeCanvas) return false;
+
 const fr = GM.sprites ? GM.sprites.frame : 0;
 sweepLayers(fr);
 if (!Y || !Y.cv || Y.ver !== L.ver || (Y.dirty && Y.fr !== fr)) {
@@ -36776,7 +37039,7 @@ const dx0 = m.a * b[0] + m.e, dx1 = m.a * b[1] + m.e, dy0 = m.d * b[2] + m.f, dy
 
 const X0 = Math.floor(dx0 / 128) * 128, Y0 = Math.floor(dy0 / 64) * 64, w = Math.ceil(dx1) - X0, h = Math.ceil(dy1) - Y0;
 if (w <= 0 || h <= 0 || w * h > LAYER_PX) return false;
-if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ver: -1, dirty: false, fr: -1, used: fr };
+if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ma: 0, md: 0, me: 0, mf: 0, ver: -1, dirty: false, fr: -1, used: fr };
 let cv = Y.cv;
 if (!cv || cv.width < w || cv.height < h || cv.width * cv.height > 4 * w * h + 65536) {
 if (cv) { layerStats.canvases--; layerBytes(-cv.width * cv.height * 4); }
@@ -36792,7 +37055,7 @@ c.clearRect(0, 0, Math.max(Y.w, w), Math.max(Y.h, h));
 for (let i = 0; i < LSTATE.length; i++) { const k = LSTATE[i], v = ctx[k]; if (c[k] !== v) c[k] = v; }
 c.setLineDash(ctx.getLineDash());
 c.setTransform(m.a, 0, 0, m.d, m.e - X0, m.f - Y0);
-Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ver = L.ver;
+Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ma = m.a; Y.md = m.d; Y.me = m.e; Y.mf = m.f; Y.ver = L.ver;
 if (!Y.pen || Y.pen.rot !== p.rot) Y.pen = I.pen(c, p.rot);
 const pen = Y.pen;
 const missed = GF.missed;
@@ -36887,6 +37150,14 @@ const same = L.time === time && (a ? a.t === L.t && a.u === L.u && a.T === L.T &
 const held = !same && time > L.time && time - L.time < HOLD_MS && GM.sprites.inFrame() &&
 (a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
 if (same || held) { draw(L, p, m); return; }
+} else if (L && L.rot === p.rot && L.m && !m.b && !m.c && !L.m.b && !L.m.c && m.a === L.m.a && m.d === L.m.d) {
+const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null;
+if (view && ctx !== view.ctx && L.ctx === view.ctx) {
+const same = a ? a.t === L.t && a.u === L.u && a.T === L.T && a.n === L.n && !!a.run === L.run && a.cycles === L.cycles && a.mode === L.mode && a.ids === L.ids : L.t !== L.t;
+const held = !same && time > L.time && time - L.time < HOLD_MS &&
+(a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
+if (same || held) { draw(L, p, m); return; }
+}
 }
 
 const keyed = C.rideStill && a && !TIMED.has(spec.art) && GM.sprites.inFrame();
@@ -37851,12 +38122,26 @@ rect(x, y, w, h) { this.pt(x, y, this.lineWidth + 1); this.pt(x + w, y + h, this
 beginPath() {}, closePath() {}, fill() {}, stroke() {}, save() {}, restore() {}, setLineDash() {},
 };
 function supportsCached(view, ctx, type, def, n, x, y, elz, d, col) {
-if (!CL.supportSprites || ctx !== view.ctx || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
-if (!tver || tver.length !== M.W * M.H) { tver = new Uint32Array(M.W * M.H); supVer++; }
-if (SUP.size > 30000) SUP.clear();
+if (!CL.supportSprites || ctx.globalAlpha !== 1 || !G.sprites || !M.W) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+const pick = ctx !== view.ctx;
+if (!tver || tver.length !== M.W * M.H) {
+if (pick) { supports(view, ctx, type, def, n, x, y, elz, d, col); return; }
+tver = new Uint32Array(M.W * M.H); supVer++;
+}
+if (!pick && SUP.size > 30000) SUP.clear();
 const key = (((n & 255) * 1024 + x) * 1024 + y) * 4096 + (Math.round(elz * 4) & 4095), tv = tver[y * M.W + x];
 let e = SUP.get(key);
-if (!e || e.def !== def || e.x !== x || e.y !== y || e.z !== elz || e.n !== n || e.d !== d || e.c !== col[2] || e.type !== type || e.ver !== supVer || e.tv !== tv) {
+const hit = e && e.def === def && e.x === x && e.y === y && e.z === elz && e.n === n && e.d === d && e.c === col[2] && e.type === type && e.ver === supVer && e.tv === tv;
+if (pick) {
+const r = hit && e.r[view.rot];
+if (r) {
+if (r.empty) return;
+if (r.k === view.k && r.spr && r.spr.img) { view.blit(ctx, r.spr, r.ax, r.ay); return; }
+}
+supports(view, ctx, type, def, n, x, y, elz, d, col);
+return;
+}
+if (!hit) {
 e = { def, x, y, z: elz, n, d, c: col[2], col, type, ver: supVer, tv, r: [null, null, null, null] };
 SUP.set(key, e);
 }
@@ -37925,12 +38210,15 @@ return X.shade(col === 'T' ? B.trim : col, f);
 const SX = (a, b, c) => B.lx + a * B.tsx + b * B.rsx + c * B.usx, SY = (a, b, c) => B.ly + a * B.tsy + b * B.rsy + c * B.usy;
 function fillOl(ctx, color) {
 ctx.fillStyle = color; ctx.fill();
-if (B.ol && color.charAt(0) === '#') { ctx.strokeStyle = X.shade(color, 0.45); ctx.lineWidth = 0.6; ctx.stroke(); }
+if (B.ol && color.charCodeAt(0) === 35) { ctx.strokeStyle = X.shade(color, 0.45); ctx.stroke(); }
 }
 function cquad(ctx, a0, b0, c0, a1, b1, c1, a2, b2, c2, a3, b3, c3, color) {
+const lx = B.lx, ly = B.ly, tsx = B.tsx, tsy = B.tsy, rsx = B.rsx, rsy = B.rsy, usx = B.usx, usy = B.usy;
 ctx.beginPath();
-ctx.moveTo(SX(a0, b0, c0), SY(a0, b0, c0)); ctx.lineTo(SX(a1, b1, c1), SY(a1, b1, c1));
-ctx.lineTo(SX(a2, b2, c2), SY(a2, b2, c2)); ctx.lineTo(SX(a3, b3, c3), SY(a3, b3, c3));
+ctx.moveTo(lx + a0 * tsx + b0 * rsx + c0 * usx, ly + a0 * tsy + b0 * rsy + c0 * usy);
+ctx.lineTo(lx + a1 * tsx + b1 * rsx + c1 * usx, ly + a1 * tsy + b1 * rsy + c1 * usy);
+ctx.lineTo(lx + a2 * tsx + b2 * rsx + c2 * usx, ly + a2 * tsy + b2 * rsy + c2 * usy);
+ctx.lineTo(lx + a3 * tsx + b3 * rsx + c3 * usx, ly + a3 * tsy + b3 * rsy + c3 * usy);
 ctx.closePath();
 fillOl(ctx, color);
 }
@@ -37948,35 +38236,43 @@ function prism(ctx, pts, e0, e1, col, cap, along) {
 const n = pts.length >> 1, px = B.lx, py = B.ly;
 const mx = along ? B.tsx : B.rsx, my = along ? B.tsy : B.rsy, ex = along ? B.rsx : B.tsx, ey = along ? B.rsy : B.tsy;
 const vm = along ? B.vt : B.vr, mu = along ? B.tu : B.ru, mv = along ? B.tv : B.rv, mz = along ? B.tz : B.rz;
+const usx = B.usx, usy = B.usy, vu = B.vu, uu = B.uu, uv = B.uv, uz = B.uz;
+const e0x = e0 * ex, e0y = e0 * ey, e1x = e1 * ex, e1y = e1 * ey;
 for (let k = 0; k < n; k++) {
-const j = (k + 1) % n, m0 = pts[2 * k], c0 = pts[2 * k + 1], m1 = pts[2 * j], c1 = pts[2 * j + 1], dm = m1 - m0, dc = c1 - c0;
-if (dc * vm - dm * B.vu <= 0) continue;
-const len = Math.sqrt(dm * dm + dc * dc) || 1, f = litF((dc * mu - dm * B.uu) / len, (dc * mv - dm * B.uv) / len, (dc * mz - dm * B.uz) / len);
+const j = k + 1 === n ? 0 : k + 1, m0 = pts[2 * k], c0 = pts[2 * k + 1], m1 = pts[2 * j], c1 = pts[2 * j + 1], dm = m1 - m0, dc = c1 - c0;
+if (dc * vm - dm * vu <= 0) continue;
+const len = Math.sqrt(dm * dm + dc * dc) || 1, f = litF((dc * mu - dm * uu) / len, (dc * mv - dm * uv) / len, (dc * mz - dm * uz) / len);
 ctx.beginPath();
-ctx.moveTo(px + m0 * mx + e0 * ex + c0 * B.usx, py + m0 * my + e0 * ey + c0 * B.usy);
-ctx.lineTo(px + m1 * mx + e0 * ex + c1 * B.usx, py + m1 * my + e0 * ey + c1 * B.usy);
-ctx.lineTo(px + m1 * mx + e1 * ex + c1 * B.usx, py + m1 * my + e1 * ey + c1 * B.usy);
-ctx.lineTo(px + m0 * mx + e1 * ex + c0 * B.usx, py + m0 * my + e1 * ey + c0 * B.usy);
+ctx.moveTo(px + m0 * mx + e0x + c0 * usx, py + m0 * my + e0y + c0 * usy);
+ctx.lineTo(px + m1 * mx + e0x + c1 * usx, py + m1 * my + e0y + c1 * usy);
+ctx.lineTo(px + m1 * mx + e1x + c1 * usx, py + m1 * my + e1y + c1 * usy);
+ctx.lineTo(px + m0 * mx + e1x + c0 * usx, py + m0 * my + e1y + c0 * usy);
 ctx.closePath();
 fillOl(ctx, tint(col, f));
 }
-const e = (along ? B.sr : B.st) > 0 ? e1 : e0;
+const e = (along ? B.sr : B.st) > 0 ? e1 : e0, eex = e * ex, eey = e * ey;
 ctx.beginPath();
 for (let k = 0; k < n; k++) {
-const x = px + pts[2 * k] * mx + e * ex + pts[2 * k + 1] * B.usx, y = py + pts[2 * k] * my + e * ey + pts[2 * k + 1] * B.usy;
+const x = px + pts[2 * k] * mx + eex + pts[2 * k + 1] * usx, y = py + pts[2 * k] * my + eey + pts[2 * k + 1] * usy;
 if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
 }
 ctx.closePath();
 fillOl(ctx, tint(cap === undefined ? col : cap, along ? B.fr : B.ft));
 }
-const WC = [], WS = [];
+const WC = [], WS = [], WH_OL = X.shade('#2a2a2e', 0.45);
 for (let k = 0; k < 8; k++) { WC.push(Math.cos(k * Math.PI / 4)); WS.push(Math.sin(k * Math.PI / 4)); }
 function wheel(ctx, a, b, c, r) {
+const bx = B.lx + a * B.tsx + b * B.rsx + c * B.usx, by = B.ly + a * B.tsy + b * B.rsy + c * B.usy;
+const rtx = r * B.tsx, rty = r * B.tsy, rux = r * B.usx, ruy = r * B.usy;
 ctx.beginPath();
-for (let k = 0; k < 8; k++) { const ca = a + r * WC[k], cc = c + r * WS[k]; if (k) ctx.lineTo(SX(ca, b, cc), SY(ca, b, cc)); else ctx.moveTo(SX(ca, b, cc), SY(ca, b, cc)); }
+for (let k = 0; k < 8; k++) {
+const x = bx + rtx * WC[k] + rux * WS[k], y = by + rty * WC[k] + ruy * WS[k];
+if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+}
 ctx.closePath();
-fillOl(ctx, '#2a2a2e');
-if (r > 0.21) { ctx.beginPath(); ctx.arc(SX(a, b, c), SY(a, b, c), 1.1, 0, 6.3); ctx.fillStyle = '#9aa0aa'; ctx.fill(); }
+ctx.fillStyle = '#2a2a2e'; ctx.fill();
+if (B.ol) { ctx.strokeStyle = WH_OL; ctx.stroke(); }
+if (r > 0.21) { ctx.beginPath(); ctx.arc(bx, by, 1.1, 0, 6.3); ctx.fillStyle = '#9aa0aa'; ctx.fill(); }
 }
 const DN = 16, DC = [], DS = [];
 for (let k = 0; k < DN; k++) { DC.push(Math.cos(k * 2 * Math.PI / DN)); DS.push(Math.sin(k * 2 * Math.PI / DN)); }
@@ -37987,16 +38283,19 @@ ctx.closePath();
 }
 function disc(ctx, r, c0, c1, col, floor, inner) {
 ring(ctx, r + 0.14, c0); ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.fill();
+ctx.lineWidth = 0.5;
 for (let k = 0; k < DN; k++) {
-const j = (k + 1) % DN, na = (DC[k] + DC[j]) / 2, nb = (DS[k] + DS[j]) / 2;
+const j = k + 1 === DN ? 0 : k + 1, na = (DC[k] + DC[j]) * 0.5, nb = (DS[k] + DS[j]) * 0.5;
 if (na * B.vt + nb * B.vr <= 0) continue;
+const dck = DC[k] * r, dsk = DS[k] * r, dcj = DC[j] * r, dsj = DS[j] * r;
 ctx.beginPath();
-ctx.moveTo(SX(DC[k] * r, DS[k] * r, c0), SY(DC[k] * r, DS[k] * r, c0)); ctx.lineTo(SX(DC[j] * r, DS[j] * r, c0), SY(DC[j] * r, DS[j] * r, c0));
-ctx.lineTo(SX(DC[j] * r, DS[j] * r, c1), SY(DC[j] * r, DS[j] * r, c1)); ctx.lineTo(SX(DC[k] * r, DS[k] * r, c1), SY(DC[k] * r, DS[k] * r, c1));
+ctx.moveTo(SX(dck, dsk, c0), SY(dck, dsk, c0)); ctx.lineTo(SX(dcj, dsj, c0), SY(dcj, dsj, c0));
+ctx.lineTo(SX(dcj, dsj, c1), SY(dcj, dsj, c1)); ctx.lineTo(SX(dck, dsk, c1), SY(dck, dsk, c1));
 ctx.closePath();
 const cc = tint(col, litF(na * B.tu + nb * B.ru, na * B.tv + nb * B.rv, na * B.tz + nb * B.rz));
-ctx.fillStyle = ctx.strokeStyle = cc; ctx.lineWidth = 0.5; ctx.fill(); ctx.stroke();
+ctx.fillStyle = ctx.strokeStyle = cc; ctx.fill(); ctx.stroke();
 }
+if (B.ol) ctx.lineWidth = 0.6;
 if (B.su <= 0) return;
 ring(ctx, r, c1); fillOl(ctx, tint(col, B.fu));
 ring(ctx, r * inner, c1 - 0.12); ctx.fillStyle = tint(floor, B.fu); ctx.fill();
@@ -38007,7 +38306,6 @@ function rider(ctx, d, id, a, b, sz, kind) {
 const RG = G.rides.gfx, x0 = B.lx + a * B.tsx + b * B.rsx, y0 = B.ly + a * B.tsy + b * B.rsy, c1 = sz + 0.55;
 if (kind === 's') { cseg(ctx, a, b - 0.08, sz - 0.72, a, b - 0.08, sz + 0.04, LEGS, 1.7); cseg(ctx, a, b + 0.08, sz - 0.72, a, b + 0.08, sz + 0.04, LEGS, 1.7); }
 else if (kind === 'v') { cseg(ctx, a + 0.02, b - 0.09, sz + 0.02, a + 0.2, b - 0.09, sz - 0.6, LEGS, 1.7); cseg(ctx, a + 0.02, b + 0.09, sz + 0.02, a + 0.2, b + 0.09, sz - 0.6, LEGS, 1.7); }
-ctx.lineCap = 'butt';
 ctx.beginPath(); ctx.moveTo(x0 + sz * B.usx, y0 + sz * B.usy); ctx.lineTo(x0 + c1 * B.usx, y0 + c1 * B.usy);
 if (B.ol) { ctx.strokeStyle = OUT; ctx.lineWidth = 5.4; ctx.stroke(); }
 ctx.strokeStyle = RG.shirt(id); ctx.lineWidth = 4.2; ctx.stroke();
@@ -38037,30 +38335,35 @@ if (kind === 'k') { ctx.beginPath(); ctx.arc(hx + 0.12 * B.tsx, hy + 0.12 * B.ts
 ctx.beginPath(); ctx.arc(hx + 0.12 * B.usx, hy + 0.12 * B.usy, 2.5, Math.PI, 6.3); ctx.fillStyle = top; ctx.fill();
 }
 function harness(ctx, a, b, sz) {
+ctx.strokeStyle = '#2d303a'; ctx.lineWidth = 1.4;
 for (let s = -1; s <= 1; s += 2) {
 const bb = b + s * 0.16;
 ctx.beginPath();
 ctx.moveTo(SX(a - 0.12, bb, sz + 0.7), SY(a - 0.12, bb, sz + 0.7));
 ctx.lineTo(SX(a + 0.2, bb, sz + 0.62), SY(a + 0.2, bb, sz + 0.62));
 ctx.lineTo(SX(a + 0.24, bb, sz + 0.18), SY(a + 0.24, bb, sz + 0.18));
-ctx.strokeStyle = '#2d303a'; ctx.lineWidth = 1.4; ctx.stroke();
+ctx.stroke();
 }
 }
 const METAL = '#b8bcc4', DK = '#3a3d4a';
 function row(ctx, d, p) {
 const a = p[2], bs = p[3], k0 = p[4], sz = p[5], bar = p[6], n = bs.length, behind = B.st < 0;
+const hn = bar === 'h' || bar === 's' || bar === 'v';
 let any = false;
-for (let k = 0; k < n; k++) if (d.ids[d.i0 + k0 + k] !== undefined && k0 + k < d.seats) any = true;
+if (hn && behind) {
+for (let k = 0; k < n; k++) if (d.ids[d.i0 + k0 + k] !== undefined && k0 + k < d.seats) { any = true; break; }
+}
 if (bar === 'l' && behind) cseg(ctx, a + 0.3, bs[0] - 0.24, sz + 0.42, a + 0.3, bs[n - 1] + 0.24, sz + 0.42, METAL, 1.3);
 if (bar === 'k' && behind) cseg(ctx, a + 0.42, -0.14, sz + 0.3, a + 0.42, 0.14, sz + 0.3, DK, 1.3);
 for (let i = 0; i < n; i++) {
-const k = B.sr > 0 ? i : n - 1 - i, id = d.ids[d.i0 + k0 + k], b = bs[k], hn = bar === 'h' || bar === 's' || bar === 'v';
+const k = B.sr > 0 ? i : n - 1 - i, id = d.ids[d.i0 + k0 + k], b = bs[k];
 if (hn && behind && any) harness(ctx, a, b, sz);
 if (id !== undefined && k0 + k < d.seats) rider(ctx, d, id, a, b, sz, bar);
 if (hn && !behind) harness(ctx, a, b, sz);
 }
 if (bar === 'l' && !behind) cseg(ctx, a + 0.3, bs[0] - 0.24, sz + 0.42, a + 0.3, bs[n - 1] + 0.24, sz + 0.42, METAL, 1.3);
 if (bar === 'k' && !behind) cseg(ctx, a + 0.42, -0.14, sz + 0.3, a + 0.42, 0.14, sz + 0.3, DK, 1.3);
+if (B.ol) ctx.lineWidth = 0.6;
 }
 function lodRiders(ctx, d, sp) {
 for (let k = 0; k < sp.length && k < d.seats; k++) {
@@ -38071,14 +38374,15 @@ if (id !== undefined) cseg(ctx, sp[k][0], sp[k][1], sp[k][2], sp[k][0], sp[k][1]
 
 function drawRail(ctx, d) {
 const r = d.rail, c0 = d.rc;
+ctx.lineCap = 'round';
 for (let m = 0; m < 3; m++) {
-const o = m * 9, w = m ? 2.72 : 4.3;
+const o = m * 9, w = m ? 2.72 : 4.3, base = m ? c0 : X.mix(c0, '#000000', 0.18);
 ctx.beginPath();
 ctx.moveTo(SX(r[o], r[o + 1], r[o + 2]), SY(r[o], r[o + 1], r[o + 2]));
-for (let k = 1; k < 3; k++) { const j = o + k * 3; ctx.lineTo(SX(r[j], r[j + 1], r[j + 2]), SY(r[j], r[j + 1], r[j + 2])); }
-ctx.lineCap = 'round';
-ctx.strokeStyle = X.shade(m ? c0 : X.mix(c0, '#000000', 0.18), 0.82); ctx.lineWidth = w; ctx.stroke();
-ctx.strokeStyle = X.shade(m ? c0 : X.mix(c0, '#000000', 0.18), 1.28); ctx.lineWidth = w * 0.3; ctx.stroke();
+ctx.lineTo(SX(r[o + 3], r[o + 4], r[o + 5]), SY(r[o + 3], r[o + 4], r[o + 5]));
+ctx.lineTo(SX(r[o + 6], r[o + 7], r[o + 8]), SY(r[o + 6], r[o + 7], r[o + 8]));
+ctx.strokeStyle = X.shade(base, 0.82); ctx.lineWidth = w; ctx.stroke();
+ctx.strokeStyle = X.shade(base, 1.28); ctx.lineWidth = w * 0.3; ctx.stroke();
 }
 }
 
@@ -38121,6 +38425,7 @@ return;
 const v = d.first && sh.first ? sh.first : d.last && sh.last ? sh.last : sh.mid, parts = v.parts;
 const ord = v.ord[(B.st > 0 ? 1 : 0) | (B.sr > 0 ? 2 : 0) | (B.su > 0 ? 4 : 0)];
 if (d.wake > 0) wake(ctx, d);
+ctx.lineWidth = 0.6;
 for (let k = 0; k < ord.length; k++) {
 const o = parts[ord[k]], p = o.p;
 switch (o.t) {
@@ -38136,24 +38441,27 @@ case 'band': { const bb = B.sr * p[6]; cquad(ctx, p[2], bb, p[4], p[3], bb, p[4]
 case 'q':
 if (p[4][0] * B.vt + p[4][1] * B.vr + p[4][2] * B.vu > 0) { const q = p[2]; cquad(ctx, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], p[3]); }
 break;
-case 'ln': cseg(ctx, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); break;
+case 'ln': cseg(ctx, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); ctx.lineWidth = 0.6; break;
 case 'dot':
 ctx.beginPath(); ctx.arc(SX(p[2], p[3], p[4]), SY(p[2], p[3], p[4]), p[5], 0, 6.3);
 ctx.fillStyle = p[6]; ctx.fill();
 ctx.strokeStyle = OUT; ctx.lineWidth = 0.5; ctx.stroke();
+ctx.lineWidth = 0.6;
 break;
 case 'row': row(ctx, d, p); break;
 case 'disc': disc(ctx, p[2], p[3], p[4], p[5], p[6], p[7]); break;
-case 'heads':
-for (let hi = 0; hi < p[2].length; hi++) {
-const hid = d.ids[d.i0 + hi * 2 + (B.sr > 0 ? 1 : 0)];
+case 'heads': {
+const RG = G.rides.gfx, hb = B.sr * p[4], hc = p[3], arr = p[2], h0 = B.sr > 0 ? 1 : 0;
+for (let hi = 0; hi < arr.length; hi++) {
+const hid = d.ids[d.i0 + hi * 2 + h0];
 if (hid === undefined) continue;
-const ha = p[2][hi], hb = B.sr * p[4], hc = p[3];
-cquad(ctx, ha - 0.24, hb, hc, ha + 0.24, hb, hc, ha + 0.24, hb, hc + 0.2, ha - 0.24, hb, hc + 0.2, G.rides.gfx.shirt(hid));
+const ha = arr[hi];
+cquad(ctx, ha - 0.24, hb, hc, ha + 0.24, hb, hc, ha + 0.24, hb, hc + 0.2, ha - 0.24, hb, hc + 0.2, RG.shirt(hid));
 ctx.beginPath(); ctx.arc(SX(ha, hb, hc + 0.36), SY(ha, hb, hc + 0.36), 1.9, 0, 6.3);
-ctx.fillStyle = G.rides.gfx.head(hid)[0]; ctx.fill(); ctx.strokeStyle = OUT; ctx.lineWidth = 0.6; ctx.stroke();
+ctx.fillStyle = RG.head(hid)[0]; ctx.fill(); ctx.strokeStyle = OUT; ctx.stroke();
 }
 break;
+}
 }
 }
 if (d.rail && B.vu > -0.6) drawRail(ctx, d);
@@ -46027,9 +46335,12 @@ case PO.MOW: lean = 1.1; break;
 }
 return [fx * lean * 1.35, dy];
 }
-var HEAD_OFF = [];
+var HEAD_N = L.FRAMES.length * 16, HEAD_DX = new Float64Array(HEAD_N), HEAD_DY = new Float64Array(HEAD_N);
 (function () {
-for (var p = 0; p < L.FRAMES.length; p++) for (var fr = 0; fr < 4; fr++) for (var d = 0; d < 4; d++) HEAD_OFF[(p * 4 + fr) * 4 + d] = headOffset(p, fr, d);
+for (var p = 0; p < L.FRAMES.length; p++) for (var fr = 0; fr < 4; fr++) for (var d = 0; d < 4; d++) {
+var o = headOffset(p, fr, d), idx = (p << 4) | (fr << 2) | d;
+HEAD_DX[idx] = o[0]; HEAD_DY[idx] = o[1];
+}
 })();
 
 var LEG_STAND = [0, PO.STAND, 0], LEG_A = [1, PO.WALK, 0], LEG_B = [2, PO.WALK, 2], LEG_SIT = [3, PO.SIT, 0], LEG_CROUCH = [4, PO.FIX, 0];
@@ -46086,18 +46397,26 @@ function holds(pose) { return pose <= PO.QUEUE ? pose !== PO.SIT : pose >= PO.EA
 /** The food or drink is at his mouth: a bite or a sip (EAT / DRINK, frame 0). */
 function raisedItem(item, pose, frame) { return (item === 3 || item === 4) && (pose === PO.EAT || pose === PO.DRINK) && !frame; }
 var LIFT = 0.3;                    // height units a jumping figure leaves the ground (frame 1)
+var FRAMES_LEN = L.FRAMES.length, P_STAND = PO.STAND, P_WALK = PO.WALK, P_JUMP = PO.JUMP, P_SICK = PO.SICK;
 var STAFF_BITS = (7 << 22) | (1 << 25);
 var LEG_MASK = (7 << 4) | STAFF_BITS, TORSO_MASK = 15 | (3 << 7) | STAFF_BITS;
 var HEAD_MASK = (3 << 7) | (7 << 9) | (3 << 12) | (3 << 14) | STAFF_BITS;
-var caches = {};       // view.k -> Maps of sprites by numeric key
-function cacheFor(k) { return caches[k] || (caches[k] = { whole: new Map(), legs: new Map(), torso: new Map(), head: new Map(), item: new Map(), low: new Map() }); }
+var caches = {}, lastK = -1, lastCh = null;       // view.k -> Maps of sprites by numeric key
+function cacheFor(k) {
+var ch = caches[k];
+if (!ch) ch = caches[k] = { whole: new Map(), legs: new Map(), torso: new Map(), head: new Map(), item: new Map(), low: new Map() };
+lastK = k; lastCh = ch;
+return ch;
+}
 function isCostume(look) { return ((look >> 22) & 7) === 4; }
 
 function legSprite(view, ch, look, lg, vd) {
-var lk = look & LEG_MASK;
-if ((look >> 22) & 7) lk |= look & 15;      // uniform colour or costume
-var key = (lk * 8 + lg[0]) * 4 + vd, s = ch.legs.get(key);
+var staff = (look >> 22) & 7;
+var key = ((staff ? (look & 15) : 0) << 12) | (staff << 9) | (((look >> 25) & 1) << 8) | (((look >> 4) & 7) << 5) | (lg[0] << 2) | vd;
+var s = ch.legs.get(key);
 if (!s) {
+var lk = look & LEG_MASK;
+if (staff) lk |= look & 15;      // uniform colour or costume
 var o = L.unpack(lk);
 s = view.sprite('peep.l:' + key, function () { return { w: 16, h: 14, ax: 8, ay: 10, draw: function (c) { figure(c, o, lg[1], lg[2], vd, false, 1); } }; });
 ch.legs.set(key, s);
@@ -46105,9 +46424,10 @@ ch.legs.set(key, s);
 return s;
 }
 function torsoSprite(view, ch, look, pose, frame, vd) {
-var lk = look & TORSO_MASK, key = ((lk * 16 + pose) * 4 + frame) * 4 + vd, s = ch.torso.get(key);
+var key = (((look >> 22) & 15) << 14) | (((look >> 7) & 3) << 12) | ((look & 15) << 8) | (pose << 4) | (frame << 2) | vd;
+var s = ch.torso.get(key);
 if (!s) {
-var o = L.unpack(lk), wd = wide(pose), up = pose === PO.JUGGLE ? 8 : 0;
+var o = L.unpack(look & TORSO_MASK), wd = wide(pose), up = pose === PO.JUGGLE ? 8 : 0;
 s = view.sprite('peep.b:' + key, function () {
 return { w: wd ? 30 : 16, h: 27 + up, ax: wd ? 15 : 8, ay: 23 + up, draw: function (c) { figure(c, o, pose, frame, vd, false, 2); } };
 });
@@ -46116,13 +46436,15 @@ ch.torso.set(key, s);
 return s;
 }
 function headSprite(view, ch, look, sickFace, vd) {
-var lk = look & HEAD_MASK;
-if (isCostume(look)) lk |= look & 15;
-var key = (lk * 2 + sickFace) * 4 + vd, s = ch.head.get(key);
+var stf = (look >> 22) & 15;
+var key = ((stf & 7) === 4 ? (look & 15) << 16 : 0) | (stf << 12) | (((look >> 7) & 511) << 3) | (sickFace << 2) | vd;
+var s = ch.head.get(key);
 if (!s) {
+var lk = look & HEAD_MASK;
+if ((stf & 7) === 4) lk |= look & 15;
 var o = L.unpack(lk);
-var tall = isCostume(look) ? 4 : 0;             // (rabbit ears, antenna, plume)
-s = view.sprite('peep.h:' + key, function () { return { w: 15 + tall / 2, h: 13 + tall, ax: 7.5 + tall / 4, ay: 24.5 + tall, draw: function (c) { figure(c, o, PO.STAND, 0, vd, false, 4, sickFace); } }; });
+var tall = (stf & 7) === 4 ? 4 : 0;             // (rabbit ears, antenna, plume)
+s = view.sprite('peep.h:' + key, function () { return { w: 15 + tall / 2, h: 13 + tall, ax: 7.5 + tall / 4, ay: 24.5 + tall, draw: function (c) { figure(c, o, P_STAND, 0, vd, false, 4, sickFace); } }; });
 ch.head.set(key, s);
 }
 return s;
@@ -46130,11 +46452,11 @@ return s;
 
 
 function lowSprite(view, ch, look, pose, frame, vd) {
-var hat = (look >> 12) & 3, staff = (look >> 22) & 7;
-var hc = hat ? 6 + ((look >> 14) & 1) : ((look >> 9) & 7) % 6;
+var hat = (look >> 12) & 3, staff = (look >> 22) & 7, hr = (look >> 9) & 7;
+var hc = hat ? 6 + ((look >> 14) & 1) : (hr >= 6 ? hr - 6 : hr);
 var lk = (look & 15) | (((look >> 8) & 1) << 4) | (hc << 5) | (((look >> 25) & 1) << 8) | (staff << 9);
-frame = pose === PO.WALK ? frame & 2 : pose === PO.MOW ? frame & 1 : 0;
-var key = ((lk * 16 + pose) * 4 + frame) * 4 + vd, s = ch.low.get(key);
+frame = pose === P_WALK ? frame & 2 : pose === PO.MOW ? frame & 1 : 0;
+var key = (lk << 8) | (pose << 4) | (frame << 2) | vd, s = ch.low.get(key);
 if (!s) {
 var o = { shirt: look & 15, trousers: 2, skin: ((look >> 8) & 1) * 2, hair: hc < 6 ? hc : 0, hat: hc < 6 ? 0 : 1, hatCol: hc < 6 ? 0 : hc - 6, item: 0, itemCol: 0, staff: staff, child: (look >> 25) & 1 };
 var wd = wide(pose), up = pose === PO.JUGGLE ? 6 : staff === 4 ? 4 : 0;
@@ -46163,13 +46485,25 @@ ch.low.set(-1 - lk, s);
 }
 return s;
 }
+function itemSpriteFast(view, ch, item, look, pose, vd, frame) {
+var up = raisedItem(item, pose, frame) ? 1 : 0;
+if (up && vd !== 1 && vd !== 2) return null;           // at his mouth, hidden by his head
+var col = (look >> 19) & 7, child = (look >> 25) & 1;
+var key = (item << 7) | (col << 4) | (child << 3) | (vd << 1) | up, s = ch.item.get(key);
+if (s) return s;
+s = view.sprite('peep.i:' + key, function () {
+return { w: 26, h: 44, ax: 13, ay: 38, draw: function (c) { itemFigure(c, item, ITEMC[col], vd, child, up); } };
+});
+ch.item.set(key, s);
+return s;
+}
 
 var PG = G.peepGfx = {
 SHIRT: SHIRT, TROUSERS: TROUSERS, SKIN: SKIN, HAIR: HAIR, HATC: HATC, ITEMC: ITEMC, UNIFORM: UNIFORM,
 /** The entertainer costumes' flat looks by costume id (see COSTUMES above); call clear() after changing one. */
 COSTUMES: COSTUMES,
 /** Forget every cached person sprite (after a palette or costume change). */
-clear: function () { for (var k in caches) delete caches[k]; G.sprites.clear('peep'); },
+clear: function () { for (var k in caches) delete caches[k]; lastK = -1; lastCh = null; G.sprites.clear('peep'); },
 /** Main uniform colour of a staff look (for swatches). */
 staffColor: function (look) { return outfit(L.unpack(look)).shirt; },
 /**
@@ -46182,31 +46516,36 @@ staffColor: function (look) { return outfit(L.unpack(look)).shirt; },
      * know is drawn as STAND.
      */
 add: function (view, look, pose, frame, dir, x, y, z, kind, id, stride) {
-if (!(pose < L.FRAMES.length)) { pose = PO.STAND; frame = 0; }
-if (pose === PO.JUMP && frame) z += LIFT;
+if (!(pose < FRAMES_LEN)) { pose = P_STAND; frame = 0; }
+if (pose === P_JUMP && frame) z += LIFT;
 var rot = view.rot, u, v;
 if (rot === 0) { u = x; v = y; } else if (rot === 1) { u = y; v = -x; } else if (rot === 2) { u = -x; v = -y; } else { u = -y; v = x; }
 var px = (u - v) * 32, py = (u + v) * 16 - z * 8;
 if (px < view.vx0 || px > view.vx1 || py < view.vy0 || py > view.vy1) return false;
 
-if (x >= 0 && y >= 0 && x < G.map.W && y < G.map.H && z + 3.25 <= G.map.base[(y | 0) * G.map.W + (x | 0)] && !R.opt.underground) return false;
-var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
+if (!R.opt.underground) {
+var M = G.map, mw = M.W;
+if (x >= 0 && y >= 0 && x < mw && y < M.H && z + 3.25 <= M.base[(y | 0) * mw + (x | 0)]) return false;
+}
+var k = view.k, ch = k === lastK ? lastCh : cacheFor(k);
 if (k < 0.4) { view.addSprite(tinySprite(view, ch, look), x, y, z, kind, id); return true; }
+var vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
 if (low) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
 else {
-if (pose === PO.WALK && frame === 3) frame = 1;
-var lg = stride !== undefined && pose !== PO.WALK && holds(pose) ? legsOf(PO.WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
+if (pose === P_WALK && frame === 3) frame = 1;
+var lg = stride !== undefined && pose !== P_WALK && holds(pose) ? legsOf(P_WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
 view.addSprite(legSprite(view, ch, look, lg, vd), x, y, z, kind, id);
 view.addSprite(torsoSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
-var hs = headSprite(view, ch, look, pose === PO.SICK ? 1 : 0, vd), off = HEAD_OFF[(pose * 4 + frame) * 4 + vd];
-if (off[0] === 0 && off[1] === 0) view.addSprite(hs, x, y, z, kind, id);
+var hs = headSprite(view, ch, look, pose === P_SICK ? 1 : 0, vd), hi = (pose << 4) | (frame << 2) | vd, hx = HEAD_DX[hi], hy = HEAD_DY[hi];
+if (hx === 0 && hy === 0) view.addSprite(hs, x, y, z, kind, id);
 else {
-var sc = (look >> 25) & 1 ? 0.8 : 1, d = off[0] * sc / 64;
-view.addSpriteSorted(hs, x + (rot === 0 || rot === 1 ? d : -d), y + (rot === 1 || rot === 2 ? d : -d), z - off[1] * sc / 8, x, y, z, kind, id);
+var sc = (look >> 25) & 1 ? 0.8 : 1, d = hx * sc / 64;
+view.addSpriteSorted(hs, x + (rot < 2 ? d : -d), y + (rot === 1 || rot === 2 ? d : -d), z - hy * sc / 8, x, y, z, kind, id);
 }
 }
-if ((look >> 16) & 7) {
-var it = PG.itemSprite(view, look, pose, dir, frame, low);
+var item = (look >> 16) & 7;
+if (item && (!low || item <= 2) && holds(pose)) {
+var it = itemSpriteFast(view, ch, item, look, pose, vd, frame);
 if (it) view.addSprite(it, x, y, z, kind, id);
 }
 return true;
@@ -46217,7 +46556,7 @@ return true;
      * crowds, that is what add() is for).
      */
 sprite: function (view, look, pose, frame, dir) {
-var ch = cacheFor(view.k), vd = (dir - view.rot) & 3, lk = look & ITEM_MASK;
+var k = view.k, ch = k === lastK ? lastCh : cacheFor(k), vd = (dir - view.rot) & 3, lk = look & ITEM_MASK;
 var key = ((lk * 16 + pose) * 4 + (frame & 3)) * 4 + vd, s = ch.whole.get(key);
 if (!s) {
 var o = L.unpack(lk), wd = wide(pose), up = pose === PO.JUGGLE ? 6 : isCostume(lk) ? 4 : 0;
@@ -46240,15 +46579,7 @@ var item = (look >> 16) & 7;
 if (!item || !holds(pose)) return null;
 var k = view.k;
 if (k < 0.4 || ((k < 0.75 || low) && item > 2)) return null;
-var vd = (dir - view.rot) & 3, up = raisedItem(item, pose, frame) ? 1 : 0;
-if (up && !(vd === 1 || vd === 2)) return null;           // at his mouth, hidden by his head
-var col = (look >> 19) & 7, child = (look >> 25) & 1, key = ((((item * 8 + col) * 2 + child) * 4) + vd) * 2 + up, ch = cacheFor(k), s = ch.item.get(key);
-if (s) return s;
-s = view.sprite('peep.i:' + key, function () {
-return { w: 26, h: 44, ax: 13, ay: 38, draw: function (c) { itemFigure(c, item, ITEMC[col], vd, child, up); } };
-});
-ch.item.set(key, s);
-return s;
+return itemSpriteFast(view, k === lastK ? lastCh : cacheFor(k), item, look, pose, (dir - view.rot) & 3, frame);
 },
 /** Animation frame of a pose at clock t (sim ticks, e.g. G.render.simTime); rate: ticks per frame. */
 frame: function (pose, t, rate) { return Math.floor(t / (rate || 6)) % L.FRAMES[pose]; },
@@ -46265,7 +46596,7 @@ return n;
 
 
 G.skins.register('flat', { peep: { add: PG.add, sprite: PG.sprite, draw: PG.draw } });
-G.events.on('skinChanged', function () { for (var k in caches) delete caches[k]; });
+G.events.on('skinChanged', function () { for (var k in caches) delete caches[k]; lastK = -1; lastCh = null; });
 
 
 /**
@@ -49519,7 +49850,7 @@ anim: noAnim,
 G.skins.placeholder('flat', fallback); G.skins.placeholder('shop', fallback);
 
 
-var rideOpts = {};
+var rideOpts = {}, ghostO = null;
 function makeOpts(typeId, dir, colors, fw, fh) {
 var type = R.type(typeId) || { w: fw, h: fh, height: 8 };
 return {
@@ -49535,8 +49866,9 @@ var o = rideOpts[ride.id], c = ride.colors;
 if (o && o.c0 === c[0] && o.c1 === c[1] && o.c2 === c[2] && o.dir === ride.dir && o.id === ride.type) return o;
 return (rideOpts[ride.id] = makeOpts(ride.type, ride.dir, c, ride.w, ride.h));
 }
-var t = R.type(el.type);
-return makeOpts(el.type, el.dir || 0, el.colors || (t && t.colors) || DEF_COLORS, el.fw || 1, el.fh || 1);
+var t = R.type(el.type), gc = el.colors || (t && t.colors) || DEF_COLORS, gd = (el.dir || 0) & 3, gw = el.fw || 1, gh = el.fh || 1;
+if (ghostO && ghostO.id === el.type && ghostO.dir === gd && ghostO.c0 === gc[0] && ghostO.c1 === gc[1] && ghostO.c2 === gc[2] && ghostO.fw === gw && ghostO.fh === gh) return ghostO;
+return (ghostO = makeOpts(el.type, gd, gc, gw, gh));
 }
 GF.optsFor = optsFor;
 function dims(o) {
@@ -49735,7 +50067,7 @@ p.box(sx - (ns ? 0.26 : 0.04), sy - (ns ? 0.04 : 0.26), 4.4, sx + (ns ? 0.26 : 0
 
 G.skins.register('flat', { hut: { entrance: hutSpec, foundation: foundation } });
 
-G.events.on('skinChanged', function () { riderCache = {}; rideOpts = {}; });
+G.events.on('skinChanged', function () { riderCache = {}; rideOpts = {}; ghostO = null; });
 RN.registerElementDrawer('ride.hut', {
 category: 'ride',
 draw: function (view, ctx, el, x, y, sx, sy) {
@@ -51106,6 +51438,16 @@ for (var i = 0; i < items.length; i++) items[i].d = dep(items[i].x, items[i].y, 
 items.sort(function (m, q) { return m.d - q.d; });
 return items;
 }
+function mkPool(n, off) {
+var pool = [], items = [], i;
+for (i = 0; i < n; i++) { pool[i] = { x: 0, y: 0, z: 0, f: 0, i: i + off, d: 0 }; items[i] = pool[i]; }
+return { pool: pool, items: items };
+}
+function sortPool(pc, rot) {
+var pool = pc.pool, items = pc.items, i;
+for (i = 0; i < pool.length; i++) items[i] = pool[i];
+return byDepth(items, rot);
+}
 /** +1 / -1: which side of the model's y axis faces the camera. */
 function nearY(o) { return dep(RX[o.dir](0, 1), RY[o.dir](0, 1), o.rot) > 0 ? 1 : -1; }
 /** Line between two model-space points. */
@@ -51131,19 +51473,28 @@ var HORSE = ['#fbfaf5', '#c98f5a', '#6b7080'];
 GF.register('carousel', {
 base: function (p, o) { p.cyl(0, 0, 1.3, 0.5, 0.9, o.c1, 16); },
 anim: function (p, o, a, lod) {
-var ang = spin(a, 1), items = [{ x: 0, y: 0, i: -1 }], i;
+var ang = spin(a, 1), tKey = a.run ? a.T : -1, pc = o._p, i, it;
+if (!pc) pc = o._p = mkPool(17, -1);
+if (pc.ang !== ang || pc.rot !== o.rot) {
 for (i = 0; i < 16; i++) {
 var th = ang + (i >> 1) * TAU / 8 + (i & 1) * TAU / 16, r = i & 1 ? 1.02 : 0.62;
-items.push({ x: Math.cos(th) * r, y: Math.sin(th) * r, i: i });
+it = pc.pool[i + 1];
+it.x = Math.cos(th) * r; it.y = Math.sin(th) * r; it.f = face(-it.y, it.x);
 }
-byDepth(items, o.rot);
+sortPool(pc, o.rot);
+pc.ang = ang; pc.rot = o.rot;
+}
+if (pc.tKey !== tKey) {
+for (i = 0; i < 16; i++) pc.pool[i + 1].z = 2 + (tKey >= 0 ? Math.sin(tKey * 0.12 + i * 1.7) * 0.45 : 0);
+pc.tKey = tKey;
+}
+var items = pc.items;
 for (i = 0; i < items.length; i++) {
-var it = items[i];
+it = items[i];
 if (it.i < 0) { p.cyl(0, 0, 0.3, 0.9, 8.2, o.c1, 8); continue; }
-var z = 2 + (a.run ? Math.sin(a.T * 0.12 + it.i * 1.7) * 0.45 : 0);
 p.line(it.x, it.y, 0.9, it.x, it.y, 8.2, '#ead9a0', 1.1);
-if (!lod) horse(p, it.x, it.y, z, HORSE[it.i % 3]);
-if (it.i < a.n) rider(p, it.x, it.y, z + 0.8, a.ids[it.i], lod, face(-it.y, it.x), SIT);      // astride, looking the way the horse goes
+if (!lod) horse(p, it.x, it.y, it.z, HORSE[it.i % 3]);
+if (it.i < a.n) rider(p, it.x, it.y, it.z + 0.8, a.ids[it.i], lod, it.f, SIT);      // astride, looking the way the horse goes
 }
 },
 front: function (p, o) {
@@ -51194,11 +51545,35 @@ if (dep(q[0], q[1], o.rot) > -0.15) rider(p, q[0], q[1], q[2] + 0.2, a.ids[i], l
 GF.register('cups', {
 base: function (p, o) { p.cyl(0, 0, 1.32, 0.5, 0.8, o.c2, 16); },
 anim: function (p, o, a, lod) {
-var ang = spin(a, 0.5), items = [{ x: 0, y: 0, i: -1 }], i, j;
-for (i = 0; i < 6; i++) items.push({ x: Math.cos(ang + i * TAU / 6) * 0.84, y: Math.sin(ang + i * TAU / 6) * 0.84, i: i });
-byDepth(items, o.rot);
+var ang = spin(a, 0.5), pc = o._p, i, j, it;
+if (!pc) {
+pc = o._p = mkPool(7, -1);
+for (i = 1; i < 7; i++) { pc.pool[i].rx = [0, 0, 0]; pc.pool[i].ry = [0, 0, 0]; pc.pool[i].rf = [0, 0, 0]; }
+}
+if (pc.ang !== ang || pc.rot !== o.rot) {
+for (i = 0; i < 6; i++) {
+it = pc.pool[i + 1];
+it.x = Math.cos(ang + i * TAU / 6) * 0.84; it.y = Math.sin(ang + i * TAU / 6) * 0.84;
+}
+sortPool(pc, o.rot);
+pc.ang = ang; pc.rot = o.rot; pc.rAng = NaN;
+}
+if (a.n > 0) {
+var mul = byMode(a, 1.5, 3, 5);
+if (pc.rAng !== ang || pc.mul !== mul) {
+for (i = 0; i < 6; i++) {
+it = pc.pool[i + 1];
+for (j = 0; j < 3; j++) {
+var th = -ang * mul + j * TAU / 3 + i, cs = Math.cos(th), sn = Math.sin(th);
+it.rx[j] = it.x + cs * 0.12; it.ry[j] = it.y + sn * 0.12; it.rf[j] = face(-cs, -sn);
+}
+}
+pc.rAng = ang; pc.mul = mul;
+}
+}
+var items = pc.items;
 for (i = 0; i < items.length; i++) {
-var it = items[i];
+it = items[i];
 if (it.i < 0) {
 p.cyl(0, 0, 0.3, 0.8, 2.6, o.c1, 8);
 p.cone(0, 0, 0.3, 2.6, 3.5, o.c0, 8);
@@ -51208,8 +51583,7 @@ continue;
 p.cyl(it.x, it.y, 0.27, 0.8, 1.7, it.i & 1 ? o.c0 : o.c1, 6, '#fbfaf5');
 for (j = 0; j < 3; j++) {
 if (it.i * 3 + j >= a.n) break;
-var th = -ang * byMode(a, 1.5, 3, 5) + j * TAU / 3 + it.i;
-rider(p, it.x + Math.cos(th) * 0.12, it.y + Math.sin(th) * 0.12, 1.5, a.ids[it.i * 3 + j], lod, face(-Math.cos(th), -Math.sin(th)), BUST);
+rider(p, it.rx[j], it.ry[j], 1.5, a.ids[it.i * 3 + j], lod, it.rf[j], BUST);
 }
 }
 },
@@ -51228,16 +51602,24 @@ var ps = posts(o);
 for (var i = 0; i < 3; i++) p.box(ps[i].x - 0.06, ps[i].y - 0.06, 0.5, ps[i].x + 0.06, ps[i].y + 0.06, 6.6, o.c0);
 },
 anim: function (p, o, a, lod) {
-var t = a.T * 0.021, items = [], i, fx = RX[o.dir], fy = RY[o.dir];
+var t = a.T * 0.021, pc = o._p, i, it;
+if (!pc) pc = o._p = mkPool(6, 0);
+if (pc.t !== t || pc.rot !== o.rot || pc.dir !== o.dir) {
+var fx = RX[o.dir], fy = RY[o.dir];
 for (i = 0; i < 6; i++) {
-var mx = (o.mx - 0.55) * Math.sin(t * (1 + 0.23 * i) + i * 2.1), my = (o.my - 0.5) * Math.sin(t * (1.3 - 0.17 * i) + i * 1.3 + 0.6);
+var a1 = t * (1 + 0.23 * i) + i * 2.1, a2 = t * (1.3 - 0.17 * i) + i * 1.3 + 0.6;
+var mx = (o.mx - 0.55) * Math.sin(a1), my = (o.my - 0.5) * Math.sin(a2);
 
-var vx = (o.mx - 0.55) * (1 + 0.23 * i) * Math.cos(t * (1 + 0.23 * i) + i * 2.1), vy = (o.my - 0.5) * (1.3 - 0.17 * i) * Math.cos(t * (1.3 - 0.17 * i) + i * 1.3 + 0.6);
-items.push({ x: fx(mx, my), y: fy(mx, my), i: i, f: mface(o, vx, vy) });
+var vx = (o.mx - 0.55) * (1 + 0.23 * i) * Math.cos(a1), vy = (o.my - 0.5) * (1.3 - 0.17 * i) * Math.cos(a2);
+it = pc.pool[i];
+it.x = fx(mx, my); it.y = fy(mx, my); it.f = mface(o, vx, vy);
 }
-byDepth(items, o.rot);
+sortPool(pc, o.rot);
+pc.t = t; pc.rot = o.rot; pc.dir = o.dir;
+}
+var items = pc.items;
 for (i = 0; i < 6; i++) {
-var it = items[i];
+it = items[i];
 p.disc(it.x, it.y, 0.72, 0.24, DARK);
 p.disc(it.x, it.y, 1.0, 0.2, it.i % 3 === 0 ? o.c0 : it.i % 3 === 1 ? o.c1 : o.c2);
 p.line(it.x, it.y, 1, it.x, it.y, 6.5, 'rgba(60,64,78,0.6)', 0.8);
@@ -51262,15 +51644,39 @@ var FRIM = 0.13;
 GF.register('ferris', {
 base: function (p, o) { aFrame(p, o, -nearY(o) * 0.5, 1.15, FHUB, o.c1, 3.4); },
 anim: function (p, o, a, lod) {
-var ang = spin(a, 1), fx = RX[o.dir], fy = RY[o.dir], ny = nearY(o), c = p.ctx, i, k, side;
-var rimF = [], rimN = [], inF = [], inN = [], yF = -ny * FRIM, yN = ny * FRIM;
-for (i = 0; i <= 24; i++) {
-var th = ang + i * TAU / 24, mx = Math.cos(th) * FR, z = FHUB + Math.sin(th) * FR * 5, zi = FHUB + Math.sin(th) * FR * 2.75;
-rimF.push(fx(mx, yF), fy(mx, yF), z); rimN.push(fx(mx, yN), fy(mx, yN), z);
-inF.push(fx(mx * 0.55, yF), fy(mx * 0.55, yF), zi); inN.push(fx(mx * 0.55, yN), fy(mx * 0.55, yN), zi);
+var ang = spin(a, 1), pc = o._p, c = p.ctx, i, k, side;
+if (!pc) {
+pc = o._p = { rimF: new Array(75), rimN: new Array(75), inF: new Array(75), inN: new Array(75), order: new Array(12), gond: new Array(12) };
+for (i = 0; i < 12; i++) pc.gond[i] = { gz: 0, x0: 0, y0: 0, x1: 0, y1: 0, cx: 0, cy: 0, rx0: 0, ry0: 0, rx1: 0, ry1: 0, tx0: 0, ty0: 0, tx1: 0, ty1: 0 };
 }
+var rimF = pc.rimF, rimN = pc.rimN, inF = pc.inF, inN = pc.inN;
+if (pc.ang !== ang || pc.rot !== o.rot || pc.prot !== p.rot || pc.dir !== o.dir) {
+var fx = RX[o.dir], fy = RY[o.dir], ny = nearY(o), yF = -ny * FRIM, yN = ny * FRIM;
+for (i = 0; i <= 24; i++) {
+var th = ang + i * TAU / 24, mx = Math.cos(th) * FR, z = FHUB + Math.sin(th) * FR * 5, zi = FHUB + Math.sin(th) * FR * 2.75, j = i * 3;
+rimF[j] = fx(mx, yF); rimF[j + 1] = fy(mx, yF); rimF[j + 2] = z;
+rimN[j] = fx(mx, yN); rimN[j + 1] = fy(mx, yN); rimN[j + 2] = z;
+inF[j] = fx(mx * 0.55, yF); inF[j + 1] = fy(mx * 0.55, yF); inF[j + 2] = zi;
+inN[j] = fx(mx * 0.55, yN); inN[j + 1] = fy(mx * 0.55, yN); inN[j + 2] = zi;
+}
+var order = pc.order, prot = p.rot;
+for (i = 0; i < 12; i++) {
+order[i] = i;
+var gm = Math.cos(ang + i * TAU / 12) * FR, gz = FHUB + Math.sin(ang + i * TAU / 12) * FR * 5, g = pc.gond[i];
+g.gz = gz;
+g.x0 = fx(gm - 0.17, -0.1); g.y0 = fy(gm - 0.17, -0.1); g.x1 = fx(gm + 0.17, 0.1); g.y1 = fy(gm + 0.17, 0.1);
+g.cx = fx(gm, 0); g.cy = fy(gm, 0);
+g.rx0 = fx(gm - 0.08, 0); g.ry0 = fy(gm - 0.08, 0); g.rx1 = fx(gm + 0.08, 0); g.ry1 = fy(gm + 0.08, 0);
+g.tx0 = fx(gm - 0.2, -0.13); g.ty0 = fy(gm - 0.2, -0.13); g.tx1 = fx(gm + 0.2, 0.13); g.ty1 = fy(gm + 0.2, 0.13);
+}
+order.sort(function (m, q) { return GF.depth(rimN[m * 6], rimN[m * 6 + 1], prot) - GF.depth(rimN[q * 6], rimN[q * 6 + 1], prot); });
+pc.hubFx = fx(0, yF); pc.hubFy = fy(0, yF); pc.hubNx = fx(0, yN); pc.hubNy = fy(0, yN);
+pc.rFace = mface(o, 0, ny);
+pc.ang = ang; pc.rot = o.rot; pc.prot = prot; pc.dir = o.dir;
+}
+var c0d = X.shade(o.c0, 0.82);
 if (lod) {
-p.path(rimF, X.shade(o.c0, 0.82), 5);
+p.path(rimF, c0d, 5);
 p.path(rimN, o.c0, 5);
 for (i = 0; i < 12; i++) {
 var lx = p.sx(rimN[i * 6], rimN[i * 6 + 1]), ly = p.sy(rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2]);
@@ -51280,27 +51686,25 @@ return;
 }
 var steel = 'rgba(84,90,108,0.9)';
 
-for (i = 0; i < 12; i++) p.line(fx(0, yF), fy(0, yF), FHUB, rimF[i * 6], rimF[i * 6 + 1], rimF[i * 6 + 2], steel, 1.5);
+for (i = 0; i < 12; i++) p.line(pc.hubFx, pc.hubFy, FHUB, rimF[i * 6], rimF[i * 6 + 1], rimF[i * 6 + 2], steel, 1.5);
 p.path(inF, o.c2, 1.3);
-p.path(rimF, X.shade(o.c0, 0.82), 3);
+p.path(rimF, c0d, 3);
 
-var order = [];
-for (i = 0; i < 12; i++) order.push(i);
-order.sort(function (m, q) { return GF.depth(rimN[m * 6], rimN[m * 6 + 1], p.rot) - GF.depth(rimN[q * 6], rimN[q * 6 + 1], p.rot); });
+var ord = pc.order, gond = pc.gond, rf = pc.rFace;
+var top0 = { top: X.shade(o.c0, 0.5) }, top2 = { top: X.shade(o.c2, 0.5) }, rcol0 = X.shade(o.c0, 0.75), rcol2 = X.shade(o.c2, 0.75);
 for (k = 0; k < 12; k++) {
-i = order[k];
-var gm = Math.cos(ang + i * TAU / 12) * FR, gz = FHUB + Math.sin(ang + i * TAU / 12) * FR * 5, col = i & 1 ? o.c2 : o.c0;
-var x0 = fx(gm - 0.17, -0.1), y0 = fy(gm - 0.17, -0.1), x1 = fx(gm + 0.17, 0.1), y1 = fy(gm + 0.17, 0.1), cx = fx(gm, 0), cy = fy(gm, 0);
+i = ord[k];
+var g = gond[i], gz = g.gz, odd = i & 1, col = odd ? o.c2 : o.c0;
 p.line(rimF[i * 6], rimF[i * 6 + 1], gz, rimN[i * 6], rimN[i * 6 + 1], gz, DARK, 1.6);           // the axle it hangs from
-p.line(cx, cy, gz, cx, cy, gz - 0.4, DARK, 1.2);
+p.line(g.cx, g.cy, gz, g.cx, g.cy, gz - 0.4, DARK, 1.2);
 
-p.box(x0, y0, gz - 3.3, x1, y1, gz - 2.3, col, { top: X.shade(col, 0.5) });
-for (side = 0; side < 2; side++) if (i * 2 + side < a.n) GF.rider(p, fx(gm + (side ? 0.08 : -0.08), 0), fy(gm + (side ? 0.08 : -0.08), 0), gz - 2.2, a.ids[i * 2 + side], false, mface(o, 0, ny), BUST);
-p.box(fx(gm - 0.2, -0.13), fy(gm - 0.2, -0.13), gz - 0.6, fx(gm + 0.2, 0.13), fy(gm + 0.2, 0.13), gz - 0.38, X.shade(col, 0.75));
+p.box(g.x0, g.y0, gz - 3.3, g.x1, g.y1, gz - 2.3, col, odd ? top2 : top0);
+for (side = 0; side < 2; side++) if (i * 2 + side < a.n) GF.rider(p, side ? g.rx1 : g.rx0, side ? g.ry1 : g.ry0, gz - 2.2, a.ids[i * 2 + side], false, rf, BUST);
+p.box(g.tx0, g.ty0, gz - 0.6, g.tx1, g.ty1, gz - 0.38, odd ? rcol2 : rcol0);
 }
 
 p.path(inN, o.c2, 1.3);
-for (i = 0; i < 12; i++) p.line(fx(0, yN), fy(0, yN), FHUB, rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2], steel, 1.5);
+for (i = 0; i < 12; i++) p.line(pc.hubNx, pc.hubNy, FHUB, rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2], steel, 1.5);
 p.path(rimN, o.c0, 3);
 },
 front: function (p, o) {
@@ -51366,37 +51770,56 @@ byDepth(walls, rot);
 for (i = 0; i < walls.length; i++) if (!walls[i].c) walls[i].c = (i * 7) % 3 ? 0 : 1;
 return walls;
 }
-function mazeWall(p, o, w) { p.box(w.b[0], w.b[1], 0.5, w.b[2], w.b[3], w.z, w.c === 2 ? o.c1 : w.c ? X.shade(o.c0, 0.9) : o.c0); }
-var mazeMen = [];
+function mazeWall(p, o, w, c0s) { p.box(w.b[0], w.b[1], 0.5, w.b[2], w.b[3], w.z, w.c === 2 ? o.c1 : w.c ? (c0s || X.shade(o.c0, 0.9)) : o.c0); }
 GF.register('maze', {
 fence: false, platform: '#cdbf96',
 base: function (p, o) {
-var walls = mazeWalls(o.dir, o.rot);
-for (var i = 0; i < walls.length; i++) mazeWall(p, o, walls[i]);
+var walls = mazeWalls(o.dir, o.rot), c0s = X.shade(o.c0, 0.9);
+for (var i = 0; i < walls.length; i++) mazeWall(p, o, walls[i], c0s);
 },
 anim: function (p, o, a, lod) {
 if (!a.n) return;
-var n = MZ.n, s = 3.8 / n, len = MZ.path.length, t = a.run ? a.T * 0.018 : 0, i, k = 0;
-
-
-
+var tKey = a.run ? a.T : -1, pc = o._p, i, k = 0;
+if (!pc) pc = o._p = { pool: [], men: [] };
+if (pc.tKey !== tKey || pc.rot !== o.rot || pc.prot !== p.rot || pc.dir !== o.dir || pc.n !== a.n) {
+var n = MZ.n, s = 3.8 / n, len = MZ.path.length, t = tKey >= 0 ? tKey * 0.018 : 0;
+var pool = pc.pool, men = pc.men;
 for (i = 0; i < a.n; i++) {
 var q = (t + i * 5.37) % (len - 1), c = Math.floor(q), f = q - c, A0 = MZ.path[c], B0 = MZ.path[c + 1];
-var m = mazeMen[i] || (mazeMen[i] = { x: 0, y: 0, d: 0, id: 0, f: 0, w: 0 });
+var m = pool[i] || (pool[i] = { x: 0, y: 0, d: 0, sx: 0, i: i, f: 0, w: 0 });
 m.x = -1.9 + (A0[0] + (B0[0] - A0[0]) * f + 0.5) * s; m.y = -1.9 + (A0[1] + (B0[1] - A0[1]) * f + 0.5) * s;
-m.d = dep(m.x, m.y, o.rot); m.id = a.ids[i];
-m.f = face(B0[0] - A0[0], B0[1] - A0[1]); m.w = a.run ? Math.floor(q * 6) & 1 : -1;      // heading and stride
+m.d = dep(m.x, m.y, o.rot); m.sx = p.sx(m.x, m.y); m.i = i;
+m.f = face(B0[0] - A0[0], B0[1] - A0[1]); m.w = tKey >= 0 ? Math.floor(q * 6) & 1 : -1;      // heading and stride
+men[i] = m;
 }
-mazeMen.length = a.n;
-mazeMen.sort(function (u, v) { return u.d - v.d; });
-if (lod) { for (i = 0; i < a.n; i++) rider(p, mazeMen[i].x, mazeMen[i].y, 1.6, mazeMen[i].id, true); return; }
-var walls = mazeWalls(o.dir, o.rot);
-function man(v) { rider(p, v.x, v.y, 0.5, v.id, false, v.f, v.w < 0 ? STAND : WALK, v.w); }       // on his feet, on the ground
+men.length = a.n;
+men.sort(function (u, v) { return u.d - v.d; });
+var walls = mazeWalls(o.dir, o.rot), lo = 0, hi = walls.length, minD = men[0].d;
+while (lo < hi) {
+var mid = (lo + hi) >> 1;
+if (walls[mid].d < minD) lo = mid + 1;
+else hi = mid;
+}
+pc.walls = walls; pc.firstWall = lo;
+pc.tKey = tKey; pc.rot = o.rot; pc.prot = p.rot; pc.dir = o.dir; pc.n = a.n;
+}
+var men = pc.men;
+if (lod) { for (i = 0; i < a.n; i++) rider(p, men[i].x, men[i].y, 1.6, a.ids[men[i].i], true); return; }
+
+
+
+var walls = pc.walls, c0s = X.shade(o.c0, 0.9), cull = p.cull, xa = p.xa - 16, xb = p.xb + 16, v;
 for (i = 0; i < walls.length; i++) {
-while (k < a.n && mazeMen[k].d <= walls[i].d) man(mazeMen[k++]);
-mazeWall(p, o, walls[i]);
+while (k < a.n && men[k].d <= walls[i].d) {
+v = men[k++];
+if (!cull || (v.sx >= xa && v.sx <= xb)) rider(p, v.x, v.y, 0.5, a.ids[v.i], false, v.f, v.w < 0 ? STAND : WALK, v.w);      // on his feet, on the ground
 }
-while (k < a.n) man(mazeMen[k++]);
+mazeWall(p, o, walls[i], c0s);
+}
+while (k < a.n) {
+v = men[k++];
+if (!cull || (v.sx >= xa && v.sx <= xb)) rider(p, v.x, v.y, 0.5, a.ids[v.i], false, v.f, v.w < 0 ? STAND : WALK, v.w);
+}
 },
 front: function (p, o) {
 
@@ -51529,16 +51952,21 @@ GF.register('swing', {
 base: function (p, o) { p.cyl(0, 0, 0.5, 0.5, 1.5, o.c2, 10); },
 anim: function (p, o, a, lod) {
 
-var v = plateau(a, 0.22), ang = spin(a, 1), top = 13 + 1.6 * v, out = 0.1 + 0.48 * v, i, c = p.ctx;
-var r1 = 0.8 + Math.sin(out) * 1.15, z1 = top - Math.cos(out) * 5.75, items = [];
+var v = plateau(a, 0.22), ang = spin(a, 1), pc = o._p, i, c = p.ctx, it;
+if (!pc) pc = o._p = mkPool(20, 0);
+if (pc.ang !== ang || pc.v !== v || pc.rot !== o.rot) {
+var top0 = 13 + 1.6 * v, out = 0.1 + 0.48 * v, r1 = 0.8 + Math.sin(out) * 1.15, z10 = top0 - Math.cos(out) * 5.75;
 for (i = 0; i < 20; i++) {
-var th = ang + i * TAU / 20;
-items.push({ x: Math.cos(th) * r1, y: Math.sin(th) * r1, cx: Math.cos(th) * 0.8, cy: Math.sin(th) * 0.8, i: i });
+var th = ang + i * TAU / 20, cs = Math.cos(th), sn = Math.sin(th);
+it = pc.pool[i];
+it.x = cs * r1; it.y = sn * r1; it.cx = cs * 0.8; it.cy = sn * 0.8; it.f = face(-it.y, it.x);
 }
-byDepth(items, o.rot);
-var col = false;
+sortPool(pc, o.rot);
+pc.ang = ang; pc.v = v; pc.rot = o.rot; pc.top = top0; pc.z1 = z10;
+}
+var items = pc.items, top = pc.top, z1 = pc.z1, col = false;
 for (i = 0; i < 20; i++) {
-var it = items[i];
+it = items[i];
 if (!col && it.d > 0) { p.cyl(0, 0, 0.2, 1.5, top, o.c2, 8); col = true; }
 if (!lod) p.line(it.cx, it.cy, top, it.x, it.y, z1 + 1, 'rgba(70,74,90,0.7)', 0.8);
 
@@ -51546,7 +51974,7 @@ var hx = p.sx(it.x, it.y), hy = p.sy(it.x, it.y, z1);
 c.fillStyle = DARK;
 if (lod) c.fillRect(hx - 2, hy - 3, 4, 3);
 else { c.fillRect(hx - 3.4, hy - 1.6, 6.8, 2.2); c.fillRect(hx - 3.4, hy - 6.5, 1.1, 5.4); c.fillRect(hx + 2.3, hy - 6.5, 1.1, 5.4); }
-if (it.i < a.n) rider(p, it.x, it.y, z1 + 0.15, a.ids[it.i], lod, face(-it.y, it.x), SIT);
+if (it.i < a.n) rider(p, it.x, it.y, z1 + 0.15, a.ids[it.i], lod, it.f, SIT);
 }
 if (!col) p.cyl(0, 0, 0.2, 1.5, top, o.c2, 8);
 p.cyl(0, 0, 0.93, top, top + 1.3, o.c0, 12);
@@ -51588,19 +52016,26 @@ if (a.run && !lod && Math.floor(a.t / 8) % 2) p.ball(fx(0, 0), fy(0, 0), B[0][2]
 GF.register('spinner', {
 base: function (p, o) { p.frustum(0, 0, 0.6, 0.3, 0.5, 4.6, o.c2, 8); },
 anim: function (p, o, a, lod) {
-var v = plateau(a, 0.2), tilt = byMode(a, 0.5, 0.78, 0.98) * v, ang = spin(a, 1), ct = Math.cos(tilt), st = Math.sin(tilt), items = [{ x: 0, y: 0, i: -1 }], i;
+var v = plateau(a, 0.2), tilt = byMode(a, 0.5, 0.78, 0.98) * v, ang = spin(a, 1), pc = o._p, i, it;
+if (!pc) pc = o._p = mkPool(9, -1);
+if (pc.ang !== ang || pc.tilt !== tilt || pc.rot !== o.rot) {
+var ct = Math.cos(tilt), st = Math.sin(tilt);
 for (i = 0; i < 8; i++) {
-var th = ang + i * TAU / 8, r = 1.18;
-items.push({ x: r * Math.cos(th) * ct, y: r * Math.sin(th), z: 6.6 + 5 * r * Math.cos(th) * st, i: i });
+var th = ang + i * TAU / 8, cs = Math.cos(th), sn = Math.sin(th), r = 1.18;
+it = pc.pool[i + 1];
+it.x = r * cs * ct; it.y = r * sn; it.z = 6.6 + 5 * r * cs * st; it.f = face(it.x, it.y);
 }
-byDepth(items, o.rot);
+sortPool(pc, o.rot);
+pc.ang = ang; pc.tilt = tilt; pc.rot = o.rot;
+}
+var items = pc.items;
 for (i = 0; i < items.length; i++) {
-var it = items[i];
+it = items[i];
 if (it.i < 0) { p.cyl(0, 0, 0.16, 4.6, 6.6, o.c2, 6); p.ball(0, 0, 6.8, 0.13, o.c1); continue; }
 p.line(0, 0, 6.6, it.x, it.y, it.z, o.c1, 2.4);
 p.disc(it.x, it.y, it.z, 0.2, it.i & 1 ? o.c0 : o.c2);
-if (it.i * 2 < a.n) rider(p, it.x - 0.06, it.y, it.z + 0.2, a.ids[it.i * 2], lod, face(it.x, it.y), SIT);
-if (it.i * 2 + 1 < a.n) rider(p, it.x + 0.06, it.y + 0.05, it.z + 0.2, a.ids[it.i * 2 + 1], lod, face(it.x, it.y), SIT);
+if (it.i * 2 < a.n) rider(p, it.x - 0.06, it.y, it.z + 0.2, a.ids[it.i * 2], lod, it.f, SIT);
+if (it.i * 2 + 1 < a.n) rider(p, it.x + 0.06, it.y + 0.05, it.z + 0.2, a.ids[it.i * 2 + 1], lod, it.f, SIT);
 }
 },
 });
@@ -51658,23 +52093,31 @@ else { pendFrame(p, o, -PAXLE, o.c0); pendFrame(p, o, PAXLE, o.c0); }
 },
 anim: function (p, o, a, lod) {
 
-var th = PMAX * byMode(a, 0.72, 1, 1) * (a.run ? Math.pow(Math.sin(Math.PI * a.u), 0.7) : 0) * Math.sin(a.T * TAU / a.ct), ct = Math.cos(th), st = Math.sin(th);
-var hs = PARM * st / 5, hz = PTOP - PARM * ct, sp = a.run ? a.T * byMode(a, 0.03, 0.05, 0.085) : 0, hx = pendX(o, hs, 0), hy = pendY(o, hs, 0), items = [{ x: hx, y: hy, i: -1 }], i, ring = [];
+var th = PMAX * byMode(a, 0.72, 1, 1) * (a.run ? Math.pow(Math.sin(Math.PI * a.u), 0.7) : 0) * Math.sin(a.T * TAU / a.ct);
+var sp = a.run ? a.T * byMode(a, 0.03, 0.05, 0.085) : 0, pc = o._p, i;
+if (!pc) { pc = o._p = mkPool(17, -1); pc.ring = new Array(51); }
+if (pc.th !== th || pc.sp !== sp || pc.rot !== o.rot || pc.dir !== o.dir) {
+var ct = Math.cos(th), st = Math.sin(th), hs = PARM * st / 5, hz0 = PTOP - PARM * ct;
+var hx0 = pendX(o, hs, 0), hy0 = pendY(o, hs, 0), ring0 = pc.ring;
+pc.pool[0].x = hx0; pc.pool[0].y = hy0;
 for (i = 0; i < 16; i++) {
-var ph = sp + i * TAU / 16, s = hs + PRING * Math.cos(ph) * ct, ax = PRING * Math.sin(ph);
-var it = { x: pendX(o, s, ax), y: pendY(o, s, ax), z: hz + 5 * PRING * Math.cos(ph) * st, i: i };
-items.push(it);
-ring.push(it.x, it.y, it.z);
+var ph = sp + i * TAU / 16, cp = Math.cos(ph), sp0 = Math.sin(ph), s = hs + PRING * cp * ct, ax = PRING * sp0;
+var it = pc.pool[i + 1];
+it.x = pendX(o, s, ax); it.y = pendY(o, s, ax); it.z = hz0 + 5 * PRING * cp * st; it.f = face(it.x - hx0, it.y - hy0);
+ring0[i * 3] = it.x; ring0[i * 3 + 1] = it.y; ring0[i * 3 + 2] = it.z;
 }
-ring.push(ring[0], ring[1], ring[2]);
+ring0[48] = ring0[0]; ring0[49] = ring0[1]; ring0[50] = ring0[2];
+sortPool(pc, o.rot);
+pc.th = th; pc.sp = sp; pc.rot = o.rot; pc.dir = o.dir; pc.hx = hx0; pc.hy = hy0; pc.hz = hz0;
+}
+var hx = pc.hx, hy = pc.hy, hz = pc.hz, items = pc.items;
 p.line(0, 0, PTOP, hx, hy, hz, o.c2, 4.2);
-p.path(ring, o.c1, 2.4);
-byDepth(items, o.rot);
+p.path(pc.ring, o.c1, 2.4);
 for (i = 0; i < items.length; i++) {
 var q = items[i];
 if (q.i < 0) { p.ball(q.x, q.y, hz, 0.13, o.c1); continue; }
 if (!lod) p.line(hx, hy, hz, q.x, q.y, q.z, 'rgba(70,74,90,0.6)', 0.9);
-if (q.i < a.n) rider(p, q.x, q.y, q.z + 0.2, a.ids[q.i], lod, face(q.x - hx, q.y - hy), SIT);
+if (q.i < a.n) rider(p, q.x, q.y, q.z + 0.2, a.ids[q.i], lod, q.f, SIT);
 }
 },
 front: function (p, o) {
@@ -55831,16 +56274,27 @@ R.registerEntityProvider('guests', function (view) {
 var st = G.state && G.state.guests, list = st && st.list;
 if (!list || !list.length) return;
 var alpha = G.sim.speed ? G.sim.alpha : 0, t = R.simTime, now = G.state.clock.tick, add = R.groupedAdd(G.skins.resolve('peep', 'add'));
-var EAT = PO.EAT, ok = EAT !== undefined, hand = L.ITEM;
-for (var i = 0; i < list.length; i++) {
-var g = list[i], s = g.s, pose, item = (g.look >> 16) & 7;
+var EAT = PO.EAT, ok = EAT !== undefined, hand = L.ITEM, FOOD = hand.FOOD, DRINK = hand.DRINK;
+var rot = view.rot;
+var ax = rot === 0 || rot === 1 ? 32 : -32, ay = rot === 1 || rot === 2 ? 32 : -32;
+var bx = rot === 0 || rot === 3 ? 16 : -16, by = rot === 0 || rot === 1 ? 16 : -16;
+var vx0 = view.vx0 - 32, vx1 = view.vx1 + 32, vy0 = view.vy0 - 32, vy1 = view.vy1 + 32;
+for (var i = 0, len = list.length; i < len; i++) {
+var g = list[i], s = g.s;
 if (s === ST.RIDE || s === ST.TOILET || s === ST.AID || s === ST.HELD || s === ST.GONE) continue;
+var x = g.x, y = g.y;
+if (g.n > 0) { x += g.vx * alpha; y += g.vy * alpha; }
+var px = ax * x + ay * y;
+if (px < vx0 || px > vx1) continue;
+var py = bx * x + by * y - g.z * 8;
+if (py < vy0 || py > vy1) continue;
+var pose, item = (g.look >> 16) & 7;
 
 
 pose = !ok ? -1 : jumping(g, now) ? PO.JUMP : now < g.ch && g.n > 0 ? PO.WAVE
-: item === hand.FOOD || item === hand.DRINK ? (((t + g.id * 11) / 40 | 0) % 3 === 0 ? (item === hand.FOOD ? EAT : PO.DRINK) : -1) : -1;
+: item === FOOD || item === DRINK ? (((t + g.id * 11) / 40 | 0) % 3 === 0 ? (item === FOOD ? EAT : PO.DRINK) : -1) : -1;
 if (g.n > 0) {
-var x = g.x + g.vx * alpha, y = g.y + g.vy * alpha, wf = PG.walkFrame(g, g.id);
+var wf = PG.walkFrame(g, g.id);
 if (pose >= 0) add(view, g.look, pose, PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9), g.dir, x, y, g.z, 'guest', g.id, wf);
 else add(view, g.look, PO.WALK, wf, g.dir, x, y, g.z, 'guest', g.id);
 continue;
@@ -55851,7 +56305,7 @@ else if (pose === PO.JUMP) { /* keeps jumping */ }
 else if (now < g.ch) pose = PO.CHEER;
 else if (s === ST.QUEUE) pose = PO.QUEUE;
 else if (pose < 0) pose = PO.STAND;
-add(view, g.look, pose, L.FRAMES[pose] > 1 ? PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9) : 0, g.dir, g.x, g.y, g.z, 'guest', g.id);
+add(view, g.look, pose, L.FRAMES[pose] > 1 ? PG.frame(pose, t + g.id * 3, pose === PO.JUMP ? 5 : 9) : 0, g.dir, x, y, g.z, 'guest', g.id);
 }
 }, { category: 'guest' });
 /** Just off a ride he loved (his newest thought, at most JUMP_FOR ticks old): he jumps for joy. */

@@ -336,6 +336,7 @@
   // Per-tile score and value plus a summed-area table, refreshed lazily for
   // the rectangle that changed since the last query.
   var tileScore = [], tileValue = [], tileMark = [], integ = [], dirtyAll = true, dirty = null;
+  var tileFountain = null, fountainGrid = null, fountainDirty = true;
   var totals = { count: 0, score: 0, value: 0, landmarks: 0 };
   var extraScore = {};          // element type -> fn(el, x, y) -> score (other modules)
   function markDirty(x0, y0, x1, y1) {
@@ -350,7 +351,7 @@
   }
   // (water that comes or goes changes the shore tiles round it too)
   G.events.on('mapChanged', function (e) { var m = e.terrain ? 1 : 0; markDirty(e.x0 - m, e.y0 - m, e.x1 + m, e.y1 + m); });
-  G.events.on('mapReset', function () { dirtyAll = true; });
+  G.events.on('mapReset', function () { dirtyAll = true; fountainDirty = true; });
   function elementScore(el, x, y) {
     if (isMine(el)) {
       var d = G.content.get('scenery', el.k);
@@ -365,7 +366,7 @@
     return fn ? +fn(el, x, y) || 0 : 0;
   }
   function recalcTile(x, y) {
-    var i = y * M.W + x, l = M.els[i], W = M.W, s = 0, v = 0, mark = 0;
+    var i = y * M.W + x, l = M.els[i], W = M.W, s = 0, v = 0, mark = 0, fnt = 0;
     if (M.water[i] > M.base[i]) s = WATER_SCORE;
     else if ((x > 0 && M.water[i - 1] > M.base[i - 1]) || (x < W - 1 && M.water[i + 1] > M.base[i + 1]) ||
       (y > 0 && M.water[i - W] > M.base[i - W]) || (y < M.H - 1 && M.water[i + W] > M.base[i + W])) s = SHORE_SCORE;
@@ -373,6 +374,7 @@
       for (var k = 0; k < l.length; k++) {
         var el = l[k];
         s += elementScore(el, x, y);
+        if ((el.t === 'scenery' || el.t === 'scenery.big') && String(el.k).indexOf('fountain') === 0) fnt = 1;
         if (M.own[i] === 1 && isMine(el) && !el.n) {
           var d = G.content.get('scenery', el.k);
           if (d) v += el.t === 'scenery.big' ? d.cost / (d.w * d.d) : d.cost;
@@ -383,6 +385,22 @@
     tileScore[i] = s;
     tileValue[i] = v;
     tileMark[i] = mark;
+    if (tileFountain[i] !== fnt) { tileFountain[i] = fnt; fountainDirty = true; }
+  }
+  function rebuildFountainGrid(W, H) {
+    fountainGrid.fill(0);
+    for (var y = 0; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        if (!tileFountain[y * W + x]) continue;
+        var fy0 = y > 2 ? y - 2 : 0, fy1 = y + 2 < H ? y + 2 : H - 1;
+        var fx0 = x > 2 ? x - 2 : 0, fx1 = x + 2 < W ? x + 2 : W - 1;
+        for (var fy = fy0; fy <= fy1; fy++) {
+          var rowOff = fy * W;
+          for (var fx = fx0; fx <= fx1; fx++) fountainGrid[rowOff + fx] = 1;
+        }
+      }
+    }
+    fountainDirty = false;
   }
   // The summed-area table and the totals are made row by row from the top: rows above the
   // first tile whose figures changed come out as they were, so only that row and the ones below
@@ -398,6 +416,9 @@
       tileScore = new Array(W * H);
       tileValue = new Array(W * H);
       tileMark = new Array(W * H);
+      tileFountain = new Uint8Array(W * H);
+      fountainGrid = new Uint8Array(W * H);
+      fountainDirty = true;
       integ = new Float64Array(w1 * (H + 1));
       runScore = new Array(H + 1); runValue = new Array(H + 1); runCount = new Array(H + 1); runMarks = new Array(H + 1);
       runScore[0] = 0; runValue[0] = 0; runCount[0] = 0; runMarks[0] = 0;
@@ -411,6 +432,7 @@
         if (y < from && (!Object.is(s0, tileScore[t]) || !Object.is(v0, tileValue[t]) || m0 !== tileMark[t])) from = y;
       }
     }
+    if (fountainDirty) rebuildFountainGrid(W, H);
     if (all) from = 0;
     if (from >= H) { dirty = null; dirtyAll = false; return; }
     var score = runScore[from], value = runValue[from], count = runCount[from], marks = runMarks[from];
@@ -615,6 +637,8 @@
     },
     /** Score of one tile (same scale as scoreAt). */
     tileScore: function (x, y) { refresh(); return M.inBounds(x, y) ? tileScore[y * M.W + x] : 0; },
+    /** Is there a fountain scenery element within Chebyshev distance 2 (5x5 grid) of tile (x, y)? */
+    fountainNear: function (x, y) { refresh(); return M.inBounds(x, y) ? !!fountainGrid[y * M.W + x] : false; },
     /**
      * Park-wide figures: {count, score, value, landmarks}. score = whole map; count and
      * value (cents, full purchase price) = player-built pieces on owned land;
@@ -841,6 +865,7 @@
       if (!state.scenery) this.init(state);
       rebuildGardens();
       dirtyAll = true;
+      fountainDirty = true;
     },
     // Vegetation of the default sandbox map. scenario.flora: density
     // multiplier, absent or 0 = bare land (tests, the title backdrop).

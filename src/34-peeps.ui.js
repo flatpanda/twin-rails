@@ -394,9 +394,12 @@
     }
     return [fx * lean * 1.35, dy];
   }
-  var HEAD_OFF = [];
+  var HEAD_N = L.FRAMES.length * 16, HEAD_DX = new Float64Array(HEAD_N), HEAD_DY = new Float64Array(HEAD_N);
   (function () {
-    for (var p = 0; p < L.FRAMES.length; p++) for (var fr = 0; fr < 4; fr++) for (var d = 0; d < 4; d++) HEAD_OFF[(p * 4 + fr) * 4 + d] = headOffset(p, fr, d);
+    for (var p = 0; p < L.FRAMES.length; p++) for (var fr = 0; fr < 4; fr++) for (var d = 0; d < 4; d++) {
+      var o = headOffset(p, fr, d), idx = (p << 4) | (fr << 2) | d;
+      HEAD_DX[idx] = o[0]; HEAD_DY[idx] = o[1];
+    }
   })();
   // Leg sprite of a pose and frame: [variant, representative pose, frame].
   var LEG_STAND = [0, PO.STAND, 0], LEG_A = [1, PO.WALK, 0], LEG_B = [2, PO.WALK, 2], LEG_SIT = [3, PO.SIT, 0], LEG_CROUCH = [4, PO.FIX, 0];
@@ -453,18 +456,26 @@
   /** The food or drink is at his mouth: a bite or a sip (EAT / DRINK, frame 0). */
   function raisedItem(item, pose, frame) { return (item === 3 || item === 4) && (pose === PO.EAT || pose === PO.DRINK) && !frame; }
   var LIFT = 0.3;                    // height units a jumping figure leaves the ground (frame 1)
+  var FRAMES_LEN = L.FRAMES.length, P_STAND = PO.STAND, P_WALK = PO.WALK, P_JUMP = PO.JUMP, P_SICK = PO.SICK;
   var STAFF_BITS = (7 << 22) | (1 << 25);
   var LEG_MASK = (7 << 4) | STAFF_BITS, TORSO_MASK = 15 | (3 << 7) | STAFF_BITS;
   var HEAD_MASK = (3 << 7) | (7 << 9) | (3 << 12) | (3 << 14) | STAFF_BITS;
-  var caches = {};       // view.k -> Maps of sprites by numeric key
-  function cacheFor(k) { return caches[k] || (caches[k] = { whole: new Map(), legs: new Map(), torso: new Map(), head: new Map(), item: new Map(), low: new Map() }); }
+  var caches = {}, lastK = -1, lastCh = null;       // view.k -> Maps of sprites by numeric key
+  function cacheFor(k) {
+    var ch = caches[k];
+    if (!ch) ch = caches[k] = { whole: new Map(), legs: new Map(), torso: new Map(), head: new Map(), item: new Map(), low: new Map() };
+    lastK = k; lastCh = ch;
+    return ch;
+  }
   function isCostume(look) { return ((look >> 22) & 7) === 4; }
 
   function legSprite(view, ch, look, lg, vd) {
-    var lk = look & LEG_MASK;
-    if ((look >> 22) & 7) lk |= look & 15;      // uniform colour or costume
-    var key = (lk * 8 + lg[0]) * 4 + vd, s = ch.legs.get(key);
+    var staff = (look >> 22) & 7;
+    var key = ((staff ? (look & 15) : 0) << 12) | (staff << 9) | (((look >> 25) & 1) << 8) | (((look >> 4) & 7) << 5) | (lg[0] << 2) | vd;
+    var s = ch.legs.get(key);
     if (!s) {
+      var lk = look & LEG_MASK;
+      if (staff) lk |= look & 15;      // uniform colour or costume
       var o = L.unpack(lk);
       s = view.sprite('peep.l:' + key, function () { return { w: 16, h: 14, ax: 8, ay: 10, draw: function (c) { figure(c, o, lg[1], lg[2], vd, false, 1); } }; });
       ch.legs.set(key, s);
@@ -472,9 +483,10 @@
     return s;
   }
   function torsoSprite(view, ch, look, pose, frame, vd) {
-    var lk = look & TORSO_MASK, key = ((lk * 16 + pose) * 4 + frame) * 4 + vd, s = ch.torso.get(key);
+    var key = (((look >> 22) & 15) << 14) | (((look >> 7) & 3) << 12) | ((look & 15) << 8) | (pose << 4) | (frame << 2) | vd;
+    var s = ch.torso.get(key);
     if (!s) {
-      var o = L.unpack(lk), wd = wide(pose), up = pose === PO.JUGGLE ? 8 : 0;
+      var o = L.unpack(look & TORSO_MASK), wd = wide(pose), up = pose === PO.JUGGLE ? 8 : 0;
       s = view.sprite('peep.b:' + key, function () {
         return { w: wd ? 30 : 16, h: 27 + up, ax: wd ? 15 : 8, ay: 23 + up, draw: function (c) { figure(c, o, pose, frame, vd, false, 2); } };
       });
@@ -483,13 +495,15 @@
     return s;
   }
   function headSprite(view, ch, look, sickFace, vd) {
-    var lk = look & HEAD_MASK;
-    if (isCostume(look)) lk |= look & 15;
-    var key = (lk * 2 + sickFace) * 4 + vd, s = ch.head.get(key);
+    var stf = (look >> 22) & 15;
+    var key = ((stf & 7) === 4 ? (look & 15) << 16 : 0) | (stf << 12) | (((look >> 7) & 511) << 3) | (sickFace << 2) | vd;
+    var s = ch.head.get(key);
     if (!s) {
+      var lk = look & HEAD_MASK;
+      if ((stf & 7) === 4) lk |= look & 15;
       var o = L.unpack(lk);
-      var tall = isCostume(look) ? 4 : 0;             // (rabbit ears, antenna, plume)
-      s = view.sprite('peep.h:' + key, function () { return { w: 15 + tall / 2, h: 13 + tall, ax: 7.5 + tall / 4, ay: 24.5 + tall, draw: function (c) { figure(c, o, PO.STAND, 0, vd, false, 4, sickFace); } }; });
+      var tall = (stf & 7) === 4 ? 4 : 0;             // (rabbit ears, antenna, plume)
+      s = view.sprite('peep.h:' + key, function () { return { w: 15 + tall / 2, h: 13 + tall, ax: 7.5 + tall / 4, ay: 24.5 + tall, draw: function (c) { figure(c, o, P_STAND, 0, vd, false, 4, sickFace); } }; });
       ch.head.set(key, s);
     }
     return s;
@@ -497,11 +511,11 @@
   // Zoom 0.5: one simplified sprite from a reduced palette (shirt, light or
   // dark skin, hair or hat colour, child, staff).
   function lowSprite(view, ch, look, pose, frame, vd) {
-    var hat = (look >> 12) & 3, staff = (look >> 22) & 7;
-    var hc = hat ? 6 + ((look >> 14) & 1) : ((look >> 9) & 7) % 6;
+    var hat = (look >> 12) & 3, staff = (look >> 22) & 7, hr = (look >> 9) & 7;
+    var hc = hat ? 6 + ((look >> 14) & 1) : (hr >= 6 ? hr - 6 : hr);
     var lk = (look & 15) | (((look >> 8) & 1) << 4) | (hc << 5) | (((look >> 25) & 1) << 8) | (staff << 9);
-    frame = pose === PO.WALK ? frame & 2 : pose === PO.MOW ? frame & 1 : 0;
-    var key = ((lk * 16 + pose) * 4 + frame) * 4 + vd, s = ch.low.get(key);
+    frame = pose === P_WALK ? frame & 2 : pose === PO.MOW ? frame & 1 : 0;
+    var key = (lk << 8) | (pose << 4) | (frame << 2) | vd, s = ch.low.get(key);
     if (!s) {
       var o = { shirt: look & 15, trousers: 2, skin: ((look >> 8) & 1) * 2, hair: hc < 6 ? hc : 0, hat: hc < 6 ? 0 : 1, hatCol: hc < 6 ? 0 : hc - 6, item: 0, itemCol: 0, staff: staff, child: (look >> 25) & 1 };
       var wd = wide(pose), up = pose === PO.JUGGLE ? 6 : staff === 4 ? 4 : 0;
@@ -530,13 +544,25 @@
     }
     return s;
   }
+  function itemSpriteFast(view, ch, item, look, pose, vd, frame) {
+    var up = raisedItem(item, pose, frame) ? 1 : 0;
+    if (up && vd !== 1 && vd !== 2) return null;           // at his mouth, hidden by his head
+    var col = (look >> 19) & 7, child = (look >> 25) & 1;
+    var key = (item << 7) | (col << 4) | (child << 3) | (vd << 1) | up, s = ch.item.get(key);
+    if (s) return s;
+    s = view.sprite('peep.i:' + key, function () {
+      return { w: 26, h: 44, ax: 13, ay: 38, draw: function (c) { itemFigure(c, item, ITEMC[col], vd, child, up); } };
+    });
+    ch.item.set(key, s);
+    return s;
+  }
 
   var PG = G.peepGfx = {
     SHIRT: SHIRT, TROUSERS: TROUSERS, SKIN: SKIN, HAIR: HAIR, HATC: HATC, ITEMC: ITEMC, UNIFORM: UNIFORM,
     /** The entertainer costumes' flat looks by costume id (see COSTUMES above); call clear() after changing one. */
     COSTUMES: COSTUMES,
     /** Forget every cached person sprite (after a palette or costume change). */
-    clear: function () { for (var k in caches) delete caches[k]; G.sprites.clear('peep'); },
+    clear: function () { for (var k in caches) delete caches[k]; lastK = -1; lastCh = null; G.sprites.clear('peep'); },
     /** Main uniform colour of a staff look (for swatches). */
     staffColor: function (look) { return outfit(L.unpack(look)).shirt; },
     /**
@@ -549,31 +575,36 @@
      * know is drawn as STAND.
      */
     add: function (view, look, pose, frame, dir, x, y, z, kind, id, stride) {
-      if (!(pose < L.FRAMES.length)) { pose = PO.STAND; frame = 0; }
-      if (pose === PO.JUMP && frame) z += LIFT;
+      if (!(pose < FRAMES_LEN)) { pose = P_STAND; frame = 0; }
+      if (pose === P_JUMP && frame) z += LIFT;
       var rot = view.rot, u, v;
       if (rot === 0) { u = x; v = y; } else if (rot === 1) { u = y; v = -x; } else if (rot === 2) { u = -x; v = -y; } else { u = -y; v = x; }
       var px = (u - v) * 32, py = (u + v) * 16 - z * 8;
       if (px < view.vx0 || px > view.vx1 || py < view.vy0 || py > view.vy1) return false;
       // in a footpath tunnel: out of sight, unless the underground view is on
-      if (x >= 0 && y >= 0 && x < G.map.W && y < G.map.H && z + 3.25 <= G.map.base[(y | 0) * G.map.W + (x | 0)] && !R.opt.underground) return false;
-      var k = view.k, ch = caches[k] || cacheFor(k), vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
+      if (!R.opt.underground) {
+        var M = G.map, mw = M.W;
+        if (x >= 0 && y >= 0 && x < mw && y < M.H && z + 3.25 <= M.base[(y | 0) * mw + (x | 0)]) return false;
+      }
+      var k = view.k, ch = k === lastK ? lastCh : cacheFor(k);
       if (k < 0.4) { view.addSprite(tinySprite(view, ch, look), x, y, z, kind, id); return true; }
+      var vd = (dir - rot) & 3, low = k < 0.75 || (R.lowDetail.on && view.main);
       if (low) view.addSprite(lowSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
       else {
-        if (pose === PO.WALK && frame === 3) frame = 1;
-        var lg = stride !== undefined && pose !== PO.WALK && holds(pose) ? legsOf(PO.WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
+        if (pose === P_WALK && frame === 3) frame = 1;
+        var lg = stride !== undefined && pose !== P_WALK && holds(pose) ? legsOf(P_WALK, stride === 3 ? 1 : stride) : legsOf(pose, frame);
         view.addSprite(legSprite(view, ch, look, lg, vd), x, y, z, kind, id);
         view.addSprite(torsoSprite(view, ch, look, pose, frame, vd), x, y, z, kind, id);
-        var hs = headSprite(view, ch, look, pose === PO.SICK ? 1 : 0, vd), off = HEAD_OFF[(pose * 4 + frame) * 4 + vd];
-        if (off[0] === 0 && off[1] === 0) view.addSprite(hs, x, y, z, kind, id);
+        var hs = headSprite(view, ch, look, pose === P_SICK ? 1 : 0, vd), hi = (pose << 4) | (frame << 2) | vd, hx = HEAD_DX[hi], hy = HEAD_DY[hi];
+        if (hx === 0 && hy === 0) view.addSprite(hs, x, y, z, kind, id);
         else {
-          var sc = (look >> 25) & 1 ? 0.8 : 1, d = off[0] * sc / 64;
-          view.addSpriteSorted(hs, x + (rot === 0 || rot === 1 ? d : -d), y + (rot === 1 || rot === 2 ? d : -d), z - off[1] * sc / 8, x, y, z, kind, id);
+          var sc = (look >> 25) & 1 ? 0.8 : 1, d = hx * sc / 64;
+          view.addSpriteSorted(hs, x + (rot < 2 ? d : -d), y + (rot === 1 || rot === 2 ? d : -d), z - hy * sc / 8, x, y, z, kind, id);
         }
       }
-      if ((look >> 16) & 7) {
-        var it = PG.itemSprite(view, look, pose, dir, frame, low);
+      var item = (look >> 16) & 7;
+      if (item && (!low || item <= 2) && holds(pose)) {
+        var it = itemSpriteFast(view, ch, item, look, pose, vd, frame);
         if (it) view.addSprite(it, x, y, z, kind, id);
       }
       return true;
@@ -584,7 +615,7 @@
      * crowds, that is what add() is for).
      */
     sprite: function (view, look, pose, frame, dir) {
-      var ch = cacheFor(view.k), vd = (dir - view.rot) & 3, lk = look & ITEM_MASK;
+      var k = view.k, ch = k === lastK ? lastCh : cacheFor(k), vd = (dir - view.rot) & 3, lk = look & ITEM_MASK;
       var key = ((lk * 16 + pose) * 4 + (frame & 3)) * 4 + vd, s = ch.whole.get(key);
       if (!s) {
         var o = L.unpack(lk), wd = wide(pose), up = pose === PO.JUGGLE ? 6 : isCostume(lk) ? 4 : 0;
@@ -607,15 +638,7 @@
       if (!item || !holds(pose)) return null;
       var k = view.k;
       if (k < 0.4 || ((k < 0.75 || low) && item > 2)) return null;
-      var vd = (dir - view.rot) & 3, up = raisedItem(item, pose, frame) ? 1 : 0;
-      if (up && !(vd === 1 || vd === 2)) return null;           // at his mouth, hidden by his head
-      var col = (look >> 19) & 7, child = (look >> 25) & 1, key = ((((item * 8 + col) * 2 + child) * 4) + vd) * 2 + up, ch = cacheFor(k), s = ch.item.get(key);
-      if (s) return s;
-      s = view.sprite('peep.i:' + key, function () {
-        return { w: 26, h: 44, ax: 13, ay: 38, draw: function (c) { itemFigure(c, item, ITEMC[col], vd, child, up); } };
-      });
-      ch.item.set(key, s);
-      return s;
+      return itemSpriteFast(view, k === lastK ? lastCh : cacheFor(k), item, look, pose, (dir - view.rot) & 3, frame);
     },
     /** Animation frame of a pose at clock t (sim ticks, e.g. G.render.simTime); rate: ticks per frame. */
     frame: function (pose, t, rate) { return Math.floor(t / (rate || 6)) % L.FRAMES[pose]; },
@@ -632,7 +655,7 @@
   // The flat art skin's person kit (table 'peep' of 72-skins.ui.js): providers and riders draw
   // through G.skins.resolve('peep', 'add' | 'sprite' | 'draw'), the animation helpers stay here.
   G.skins.register('flat', { peep: { add: PG.add, sprite: PG.sprite, draw: PG.draw } });
-  G.events.on('skinChanged', function () { for (var k in caches) delete caches[k]; });
+  G.events.on('skinChanged', function () { for (var k in caches) delete caches[k]; lastK = -1; lastCh = null; });
 
   // ----------------------------------------------------------- still lifes
   /**

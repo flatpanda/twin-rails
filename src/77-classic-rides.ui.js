@@ -2867,14 +2867,30 @@
   const OP = { BEGIN: 1, CLOSE: 2, MOVE: 3, LINE: 4, QUAD: 5, BEZ: 6, ARC: 7, ELL: 8, RECT: 9, FILL: 10, STROKE: 11, FRECT: 12, SRECT: 13,
     SAVE: 14, RESTORE: 15, TRANSLATE: 16, ROTATE: 17, SCALE: 18, TRANSFORM: 19, FTEXT: 20, STEXT: 21, SET: 22, DASH: 23, IMAGE: 24, RIDER: 25 };
   const measure = (() => { let c = null; return (font, str) => { if (!c) c = document.createElement('canvas').getContext('2d'); c.font = font; return c.measureText(str); }; })();
+  const ST_KEYS = ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
+    'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled'];
+  function makeState() {
+    return {
+      fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1,
+      font: '', textAlign: 'start', textBaseline: 'alphabetic', lineJoin: 'miter', lineCap: 'butt',
+      globalCompositeOperation: 'source-over', miterLimit: 10, lineDashOffset: 0, imageSmoothingEnabled: true,
+      free: 0,
+    };
+  }
+  function copyState(dst, src) {
+    dst.fillStyle = src.fillStyle; dst.strokeStyle = src.strokeStyle; dst.lineWidth = src.lineWidth; dst.globalAlpha = src.globalAlpha;
+    dst.font = src.font; dst.textAlign = src.textAlign; dst.textBaseline = src.textBaseline; dst.lineJoin = src.lineJoin; dst.lineCap = src.lineCap;
+    dst.globalCompositeOperation = src.globalCompositeOperation; dst.miterLimit = src.miterLimit; dst.lineDashOffset = src.lineDashOffset;
+    dst.imageSmoothingEnabled = src.imageSmoothingEnabled;
+  }
   class Rec {
     constructor() {
-      this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = {}; this.stack = []; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
+      this.isRecorder = true; this.ops = []; this.objs = []; this.real = null; this.st = makeState(); this.stack = []; this.sp = 0; this.span = []; this.x0 = 0; this.x1 = 0; this.free = 0; this.at = -1;
       this.y0 = 0; this.y1 = 0; this.rot = 0; this.box = null; this.unb = 0;
     }
     // into: a ride's last record, whose arrays are written again (no garbage a frame); rot: the pen's rotation
     begin(real, into, rot) {
-      this.real = real; this.stack.length = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
+      this.real = real; this.sp = 0; this.free = 0; this.at = -1; this.rot = rot | 0; this.unb = 0;
       this.box = into && into.box ? into.box : [0, 0, 0, 0];
       this.box[0] = this.box[2] = 1e9; this.box[1] = this.box[3] = -1e9;
       if (into && into.ops) { this.ops = into.ops; this.objs = into.objs; this.span = into.span; this.ops.length = this.objs.length = this.span.length = 0; }
@@ -2930,8 +2946,22 @@
       const r = this.reach_();
       this.box_(Math.min(x, x + w) - r, Math.max(x, x + w) + r, Math.min(y, y + h) - r, Math.max(y, y + h) + r);
     }
-    save() { this.stack.push([Object.assign({}, this.st), this.free]); this.ops.push(OP.SAVE); }
-    restore() { const t = this.stack.pop(); if (t) { this.st = t[0]; this.free = t[1]; } this.ops.push(OP.RESTORE); }
+    save() {
+      let s = this.stack[this.sp];
+      if (!s) s = this.stack[this.sp] = makeState();
+      copyState(s, this.st);
+      s.free = this.free;
+      this.sp++;
+      this.ops.push(OP.SAVE);
+    }
+    restore() {
+      if (this.sp > 0) {
+        const s = this.stack[--this.sp];
+        copyState(this.st, s);
+        this.free = s.free;
+      }
+      this.ops.push(OP.RESTORE);
+    }
     translate(x, y) { this.free = 1; this.ops.push(OP.TRANSLATE, x, y); }
     rotate(a) { this.free = 1; this.ops.push(OP.ROTATE, a); }
     scale(x, y) { this.free = 1; this.ops.push(OP.SCALE, x, y); }
@@ -2941,13 +2971,16 @@
     strokeText(t, x, y) { this.close_(); this.unb = 1; this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.STEXT, this.objs.length, x, y); this.objs.push(String(t)); }
     measureText(t) { return measure(this.st.font, t); }
     setLineDash(d) { this.ops.push(OP.DASH, this.objs.length); this.objs.push(d.slice()); }
-    drawImage() {
+    drawImage(img, a, b, c, d, e, f, g, h) {
       this.close_(); this.span.push(this.ops.length, -1e9, 1e9); this.ops.push(OP.IMAGE, this.objs.length);
-      const a = Array.prototype.slice.call(arguments), n = a.length;
-      this.objs.push(a);
+      const n = arguments.length;
+      let args, x, y, w, h2;
       // (the place it lands: (img, x, y[, w, h]) or (img, sx, sy, sw, sh, x, y, w, h))
-      const x = n >= 9 ? a[5] : a[1], y = n >= 9 ? a[6] : a[2], w = n >= 9 ? a[7] : n >= 5 ? a[3] : (a[0] && a[0].width) || 0, h = n >= 9 ? a[8] : n >= 5 ? a[4] : (a[0] && a[0].height) || 0;
-      this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h) - 1, Math.max(y, y + h) + 1);
+      if (n >= 9) { args = [img, a, b, c, d, e, f, g, h]; x = e; y = f; w = g; h2 = h; }
+      else if (n >= 5) { args = [img, a, b, c, d]; x = a; y = b; w = c; h2 = d; }
+      else { args = [img, a, b]; x = a; y = b; w = (img && img.width) || 0; h2 = (img && img.height) || 0; }
+      this.objs.push(args);
+      this.box_(Math.min(x, x + w) - 1, Math.max(x, x + w) + 1, Math.min(y, y + h2) - 1, Math.max(y, y + h2) + 1);
     }
     getTransform() { return this.real.getTransform(); }
     createLinearGradient(a, b, c, d) { return this.real.createLinearGradient(a, b, c, d); }
@@ -2959,18 +2992,35 @@
       this.box_(sx - 12, sx + 12, sy - 26, sy + 12);
     }
   }
-  for (const k of ['fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'font', 'textAlign', 'textBaseline', 'lineJoin', 'lineCap',
-    'globalCompositeOperation', 'miterLimit', 'lineDashOffset', 'imageSmoothingEnabled']) {
+  for (const k of ST_KEYS) {
     Object.defineProperty(Rec.prototype, k, { get() { return this.st[k]; }, set(v) { this.set_(k, v); } });
   }
   // Ops a replay always runs, even inside a path it leaves out (state).
-  const KEEP = new Set([OP.SET, OP.SAVE, OP.RESTORE, OP.TRANSLATE, OP.ROTATE, OP.SCALE, OP.TRANSFORM, OP.DASH, OP.RIDER]);
-  const LEN = { [OP.BEGIN]: 1, [OP.CLOSE]: 1, [OP.MOVE]: 3, [OP.LINE]: 3, [OP.QUAD]: 5, [OP.BEZ]: 7, [OP.ARC]: 7, [OP.ELL]: 9, [OP.RECT]: 5,
-    [OP.FILL]: 1, [OP.STROKE]: 1, [OP.FRECT]: 5, [OP.SRECT]: 5, [OP.FTEXT]: 4, [OP.STEXT]: 4, [OP.IMAGE]: 2 };
+  const KEEP_LUT = new Uint8Array(26);
+  KEEP_LUT[OP.SET] = KEEP_LUT[OP.SAVE] = KEEP_LUT[OP.RESTORE] = KEEP_LUT[OP.TRANSLATE] = KEEP_LUT[OP.ROTATE] =
+    KEEP_LUT[OP.SCALE] = KEEP_LUT[OP.TRANSFORM] = KEEP_LUT[OP.DASH] = KEEP_LUT[OP.RIDER] = 1;
+  const LEN = new Uint8Array(26);
+  LEN[OP.BEGIN] = LEN[OP.CLOSE] = LEN[OP.FILL] = LEN[OP.STROKE] = 1;
+  LEN[OP.IMAGE] = 2;
+  LEN[OP.MOVE] = LEN[OP.LINE] = 3;
+  LEN[OP.FTEXT] = LEN[OP.STEXT] = 4;
+  LEN[OP.QUAD] = LEN[OP.RECT] = LEN[OP.FRECT] = LEN[OP.SRECT] = 5;
+  LEN[OP.BEZ] = LEN[OP.ARC] = 7;
+  LEN[OP.ELL] = 9;
   // Style changes are applied lazily, just before something is drawn and only
   // when the value differs from the one applied last: a skipped path's styles
   // cost nothing, and a colour set again is not parsed again.
-  const pend = {}, app = {}, dirty = [];
+  const pend = {
+    fillStyle: undefined, strokeStyle: undefined, lineWidth: undefined, globalAlpha: undefined,
+    font: undefined, textAlign: undefined, textBaseline: undefined, lineJoin: undefined, lineCap: undefined,
+    globalCompositeOperation: undefined, miterLimit: undefined, lineDashOffset: undefined, imageSmoothingEnabled: undefined,
+  };
+  const app = {
+    fillStyle: undefined, strokeStyle: undefined, lineWidth: undefined, globalAlpha: undefined,
+    font: undefined, textAlign: undefined, textBaseline: undefined, lineJoin: undefined, lineCap: undefined,
+    globalCompositeOperation: undefined, miterLimit: undefined, lineDashOffset: undefined, imageSmoothingEnabled: undefined,
+  };
+  const dirty = [];
   function flush(c) {
     for (let j = 0; j < dirty.length; j++) {
       const k = dirty[j], v = pend[k];
@@ -2978,7 +3028,11 @@
     }
     dirty.length = 0;
   }
-  function forget() { for (const k in app) delete app[k]; }
+  function forget() {
+    app.fillStyle = app.strokeStyle = app.lineWidth = app.globalAlpha =
+      app.font = app.textAlign = app.textBaseline = app.lineJoin = app.lineCap =
+      app.globalCompositeOperation = app.miterLimit = app.lineDashOffset = app.imageSmoothingEnabled = undefined;
+  }
   function replay(rec, ops, objs, p, span) {
     const c = p.ctx, GF = GM.rides && GM.rides.gfx, strip = GF && GF.strip ? GF.strip() : null;
     let si = 0, skipTo = -1;
@@ -2990,8 +3044,9 @@
         si += 3;
         skipTo = x1 < strip.a || x0 > strip.b ? (si < span.length ? span[si] : ops.length) : -1;
       }
-      if (skipTo > i && !KEEP.has(ops[i])) { i += LEN[ops[i]]; continue; }
-      switch (ops[i]) {
+      const op = ops[i];
+      if (skipTo > i && !KEEP_LUT[op]) { i += LEN[op]; continue; }
+      switch (op) {
         case OP.BEGIN: c.beginPath(); i += 1; break;
         case OP.CLOSE: c.closePath(); i += 1; break;
         case OP.MOVE: c.moveTo(ops[i + 1], ops[i + 2]); i += 3; break;
@@ -3013,15 +3068,22 @@
         case OP.TRANSFORM: c.transform(ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4], ops[i + 5], ops[i + 6]); i += 7; break;
         case OP.FTEXT: if (dirty.length) flush(c); c.fillText(objs[ops[i + 1]], ops[i + 2], ops[i + 3]); i += 4; break;
         case OP.STEXT: if (dirty.length) flush(c); c.strokeText(objs[ops[i + 1]], ops[i + 2], ops[i + 3]); i += 4; break;
-        case OP.SET: { const k = objs[ops[i + 1]]; if (pend[k] !== objs[ops[i + 2]] || app[k] !== pend[k]) { pend[k] = objs[ops[i + 2]]; dirty.push(k); } i += 3; break; }
+        case OP.SET: { const k = objs[ops[i + 1]], v = objs[ops[i + 2]]; if (pend[k] !== v || app[k] !== v) { pend[k] = v; dirty.push(k); } i += 3; break; }
         case OP.DASH: c.setLineDash(objs[ops[i + 1]]); i += 2; break;
-        case OP.IMAGE: if (dirty.length) flush(c); c.drawImage.apply(c, objs[ops[i + 1]]); i += 2; break;
+        case OP.IMAGE: {
+          if (dirty.length) flush(c);
+          const a = objs[ops[i + 1]], n = a.length;
+          if (n === 9) c.drawImage(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+          else if (n === 5) c.drawImage(a[0], a[1], a[2], a[3], a[4]);
+          else c.drawImage(a[0], a[1], a[2]);
+          i += 2; break;
+        }
         case OP.RIDER:
           if (dirty.length) flush(c);
           if (GF) GF.rider(p, ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4], !!ops[i + 5], ops[i + 6] < 0 ? undefined : ops[i + 6], ops[i + 7], ops[i + 8]);
           forget();
           i += 9; break;
-        default: throw new Error('classic rides: bad record op ' + ops[i]);
+        default: throw new Error('classic rides: bad record op ' + op);
       }
     }
     if (dirty.length) flush(c);
@@ -3080,12 +3142,21 @@
   GM.events.on('skinChanged', () => { for (const Y of LAYERS) layerFree(Y); });
   function layer(L, p, m) {
     const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null, ctx = p.ctx;
-    if (!C.rideLayer || !view || ctx !== view.ctx || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
-        ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over' || !GM.gfx || !GM.gfx.makeCanvas) return false;
+    if (!C.rideLayer || !view || L.unb || m.b || m.c || m.a <= 0 || m.d <= 0 ||
+        ctx.globalAlpha !== 1 || ctx.globalCompositeOperation !== 'source-over') return false;
     const b = L.box;
     if (!(b[0] < b[1] && b[2] < b[3])) return true;
-    // (painted again in a later frame when a rider's sprite had no pixels yet)
     let Y = L.lay;
+    if (ctx !== view.ctx) {
+      if (!Y || !Y.cv || Y.ver !== L.ver || Y.dirty || !L.m || m.a !== L.m.a || m.d !== L.m.d || m.a !== Y.ma || m.d !== Y.md) return false;
+      const s = GF.strip();
+      const u0 = Math.max(0, Math.floor(Y.ma * s.a + Y.me) - Y.X0), u1 = Math.min(Y.w, Math.ceil(Y.ma * s.b + Y.me) - Y.X0);
+      if (u1 > u0) ctx.drawImage(Y.cv, u0, 0, u1 - u0, Y.h, (Y.X0 + u0 - Y.me) / Y.ma, (Y.Y0 - Y.mf) / Y.md, (u1 - u0) / Y.ma, Y.h / Y.md);
+      layerStats.drawn++;
+      return true;
+    }
+    if (!GM.gfx || !GM.gfx.makeCanvas) return false;
+    // (painted again in a later frame when a rider's sprite had no pixels yet)
     const fr = GM.sprites ? GM.sprites.frame : 0;
     sweepLayers(fr);
     if (!Y || !Y.cv || Y.ver !== L.ver || (Y.dirty && Y.fr !== fr)) {
@@ -3093,7 +3164,7 @@
       // (the canvas origin on a multiple of 128 x 64 device px: an overlay pattern repeats within it)
       const X0 = Math.floor(dx0 / 128) * 128, Y0 = Math.floor(dy0 / 64) * 64, w = Math.ceil(dx1) - X0, h = Math.ceil(dy1) - Y0;
       if (w <= 0 || h <= 0 || w * h > LAYER_PX) return false;
-      if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ver: -1, dirty: false, fr: -1, used: fr };
+      if (!Y) Y = L.lay = { cv: null, c: null, pen: null, X0: 0, Y0: 0, w: 0, h: 0, ma: 0, md: 0, me: 0, mf: 0, ver: -1, dirty: false, fr: -1, used: fr };
       let cv = Y.cv;
       if (!cv || cv.width < w || cv.height < h || cv.width * cv.height > 4 * w * h + 65536) {
         if (cv) { layerStats.canvases--; layerBytes(-cv.width * cv.height * 4); }
@@ -3109,7 +3180,7 @@
       for (let i = 0; i < LSTATE.length; i++) { const k = LSTATE[i], v = ctx[k]; if (c[k] !== v) c[k] = v; }
       c.setLineDash(ctx.getLineDash());
       c.setTransform(m.a, 0, 0, m.d, m.e - X0, m.f - Y0);
-      Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ver = L.ver;
+      Y.X0 = X0; Y.Y0 = Y0; Y.w = w; Y.h = h; Y.ma = m.a; Y.md = m.d; Y.me = m.e; Y.mf = m.f; Y.ver = L.ver;
       if (!Y.pen || Y.pen.rot !== p.rot) Y.pen = I.pen(c, p.rot);
       const pen = Y.pen;
       const missed = GF.missed;
@@ -3204,6 +3275,14 @@
       const held = !same && time > L.time && time - L.time < HOLD_MS && GM.sprites.inFrame() &&
         (a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
       if (same || held) { draw(L, p, m); return; }
+    } else if (L && L.rot === p.rot && L.m && !m.b && !m.c && !L.m.b && !L.m.c && m.a === L.m.a && m.d === L.m.d) {
+      const GF = GM.rides && GM.rides.gfx, view = GF && GF.stripView ? GF.stripView() : null;
+      if (view && ctx !== view.ctx && L.ctx === view.ctx) {
+        const same = a ? a.t === L.t && a.u === L.u && a.T === L.T && a.n === L.n && !!a.run === L.run && a.cycles === L.cycles && a.mode === L.mode && a.ids === L.ids : L.t !== L.t;
+        const held = !same && time > L.time && time - L.time < HOLD_MS &&
+          (a ? a.n === L.n && !!a.run === L.run && a.mode === L.mode && a.ids === L.ids && a.cycles === L.cycles : L.t !== L.t);
+        if (same || held) { draw(L, p, m); return; }
+      }
     }
     // a ride that stands still: the last record serves (the strips after this one find it `same`)
     const keyed = C.rideStill && a && !TIMED.has(spec.art) && GM.sprites.inFrame();

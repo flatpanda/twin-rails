@@ -82,12 +82,60 @@
     drawers[type] = typeof def === 'function' ? { draw: def } : def;
     floorDrawers = 0;
     for (var t in drawers) if (drawers[t].floor) floorDrawers++;
+    tileFlags = null;
+    elevatedFloorCount = 0;
   };
   var floorDrawers = 0;
   // Is el a floor element resting on the terrain (drawn in the floor pass)?
   function groundFloor(dr, el, x, y) {
     if (dr.floor === true) return el.z <= M.maxZ(x, y) && el.top > M.base[y * M.W + x];
     return !!dr.floor(el, x, y);
+  }
+  // Per-tile floor flags: bit 0 = has ground floor, bit 1 = has elevated floor.
+  var tileFlags = null, elevatedFloorCount = 0;
+  function computeTileFlag(x, y) {
+    var l = M.els[y * M.W + x], f = 0;
+    if (l && floorDrawers) {
+      for (var k = 0; k < l.length; k++) {
+        var el = l[k], dr = drawers[el.t];
+        if (!dr || !dr.floor) continue;
+        f |= groundFloor(dr, el, x, y) ? 1 : 2;
+        if (f === 3) break;
+      }
+    }
+    return f;
+  }
+  function updateTileFlag(x, y) {
+    var i = y * M.W + x, oldF = tileFlags[i], newF = computeTileFlag(x, y);
+    if (oldF !== newF) {
+      tileFlags[i] = newF;
+      if ((oldF & 2) !== (newF & 2)) elevatedFloorCount += (newF & 2) ? 1 : -1;
+    }
+  }
+  function rebuildTileFlags() {
+    var W = M.W, H = M.H, n = W * H;
+    tileFlags = new Uint8Array(n);
+    elevatedFloorCount = 0;
+    if (!floorDrawers) return;
+    for (var y = 0; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        var f = computeTileFlag(x, y);
+        if (f) {
+          tileFlags[y * W + x] = f;
+          if (f & 2) elevatedFloorCount++;
+        }
+      }
+    }
+  }
+  function tileFlagsChanged(x0, y0, x1, y1) {
+    if (!tileFlags || tileFlags.length !== M.W * M.H) { tileFlags = null; elevatedFloorCount = 0; return; }
+    if (x0 === undefined) { rebuildTileFlags(); return; }
+    var W = M.W, H = M.H;
+    x0 = Math.max(0, x0 | 0); y0 = Math.max(0, y0 | 0);
+    x1 = Math.min(W - 1, x1 | 0); y1 = Math.min(H - 1, y1 | 0);
+    for (var y = y0; y <= y1; y++) {
+      for (var x = x0; x <= x1; x++) updateTileFlag(x, y);
+    }
   }
   var providers = [];
   /**
@@ -1085,8 +1133,15 @@
   G.events.on('mapChanged', function (e) {
     if (e.terrain) terrainChanged(e.x0, e.y0, e.x1, e.y1);
     worldMarksChanged(e.x0, e.y0, e.x1, e.y1);
+    tileFlagsChanged(e.x0, e.y0, e.x1, e.y1);
   });
-  G.events.on('mapReset', function () { resetTerrain(); worldMarks = null; });
+  G.events.on('mapReset', function () {
+    resetTerrain();
+    worldMarks = null;
+    if (M.W && M.H) rebuildTileFlags();
+    else { tileFlags = null; elevatedFloorCount = 0; }
+    pkTileA.length = 0;
+  });
 
   // ------------------------------------------------------- the park fence
   // A low wooden fence along every edge between the park's own land and
@@ -1281,6 +1336,7 @@
     this.cacheId = '';
     this.cellStamp = 0;
     this.curAlpha = 1;
+    this._skyGrad = null; this._skyCh = 0; this._skyTop = ''; this._skyBot = '';
     this.resize();
   }
   var P = View.prototype;
@@ -1449,6 +1505,8 @@
     this.eSpr[n] = spr; this.eFn[n] = fn; this.eData[n] = data; this.eKind[n] = kind; this.eId[n] = id;
     this._link(n, y * W + x, key);
     if (!floorDrawers) return;
+    if (!tileFlags || tileFlags.length !== W * M.H) rebuildTileFlags();
+    if (!elevatedFloorCount) return;
     // Near a camera-side edge of its tile: an ELEVATED floor in the next tile
     // (a bridge deck, a raised track bed) is painted after this entity and
     // would cut what reaches over it. Draw that part again in the turn of the
@@ -1458,10 +1516,15 @@
     if (r > 0.5) r = 0.5;
     var nearE = fa > 1 - r, nearS = fb > 1 - r;
     if (nearE || nearS) {
-      var dE = (rot + 1) & 3, dS = (rot + 2) & 3;
-      if (nearE) this._strip(n, x + DX[dE], y + DY[dE], sz, key);
-      if (nearS) this._strip(n, x + DX[dS], y + DY[dS], sz, key);
-      if (nearE && nearS) this._strip(n, x + DX[dE] + DX[dS], y + DY[dE] + DY[dS], sz, key);
+      var dE = (rot + 1) & 3, dS = (rot + 2) & 3, H = M.H, tf = tileFlags;
+      var ex = x + DX[dE], ey = y + DY[dE];
+      if (nearE && ex >= 0 && ey >= 0 && ex < W && ey < H && (tf[ey * W + ex] & 2)) this._strip(n, ex, ey, sz, key);
+      var sx2 = x + DX[dS], sy2 = y + DY[dS];
+      if (nearS && sx2 >= 0 && sy2 >= 0 && sx2 < W && sy2 < H && (tf[sy2 * W + sx2] & 2)) this._strip(n, sx2, sy2, sz, key);
+      if (nearE && nearS) {
+        var cx = ex + DX[dS], cy = ey + DY[dS];
+        if (cx >= 0 && cy >= 0 && cx < W && cy < H && (tf[cy * W + cx] & 2)) this._strip(n, cx, cy, sz, key);
+      }
     }
   };
   P._strip = function (n, bx, by, sz, key) {
@@ -1948,10 +2011,17 @@
     // ---- background
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
-    var bg = ctx.createLinearGradient(0, 0, 0, ch), sky = G.skins.resolve('terrain', 'background');
-    bg.addColorStop(0, sky.top);
-    bg.addColorStop(1, sky.bottom);
-    ctx.fillStyle = bg;
+    var sky = G.skins.resolve('terrain', 'background');
+    if (!this._skyGrad || this._skyCh !== ch || this._skyTop !== sky.top || this._skyBot !== sky.bottom) {
+      var bg = ctx.createLinearGradient(0, 0, 0, ch);
+      bg.addColorStop(0, sky.top);
+      bg.addColorStop(1, sky.bottom);
+      this._skyGrad = bg;
+      this._skyCh = ch;
+      this._skyTop = sky.top;
+      this._skyBot = sky.bottom;
+    }
+    ctx.fillStyle = this._skyGrad;
     ctx.fillRect(0, 0, cw, ch);
 
     // ---- cached terrain cells
@@ -2078,6 +2148,7 @@
     this.vx0 = Lx0 - 64; this.vx1 = Lx1 + 64; this.vy0 = Ly0 - 40; this.vy1 = Ly1 + zMargin;
 
     // entity buckets
+    if (floorDrawers && (!tileFlags || tileFlags.length !== n)) rebuildTileFlags();
     if (this.head.length !== n) {
       this.head = new Int32Array(n); this.hStamp = new Int32Array(n);
       this.stamp = 0;
@@ -2109,6 +2180,7 @@
     // ---- floor pass: flat elements lying on the ground, under everything
     if (floorDrawers) {
       floorPass = 1;
+      var tf = tileFlags;
       for (d = dmin; d <= dmax; d++) {
         tu0 = Math.ceil((cmin + d) / 2); tu1 = Math.floor((cmax + d) / 2);
         for (tu = tu0; tu <= tu1; tu++) {
@@ -2116,8 +2188,10 @@
           if (rot === 0) { x = tu; y = tv; } else if (rot === 1) { x = -tv - 1; y = tu; }
           else if (rot === 2) { x = -tu - 1; y = -tv - 1; } else { x = tv; y = -tu - 1; }
           if (x < 0 || y < 0 || x >= W || y >= H) continue;
-          i = y * W + x; l = els[i]; gl = gm ? gm.get(i) : undefined;
-          if (!l && !gl) continue;
+          i = y * W + x; gl = gm ? gm.get(i) : undefined;
+          var hasFloor = tf[i] & 1;
+          if (!hasFloor && !gl) continue;
+          l = hasFloor ? els[i] : null;
           collectFloors(l, gl, x, y);
           if (!opN) continue;
           stats.els += opN;
@@ -2495,6 +2569,7 @@
   var pickCv = null, pickCtx = null, PICK_N = 64;
   var pkKind = new Int32Array(PICK_N), pkArg = new Array(PICK_N), pkTarget = new Array(PICK_N), pkX = new Int32Array(PICK_N), pkY = new Int32Array(PICK_N);
   var pkAx = new Float64Array(PICK_N), pkCy = new Float64Array(PICK_N), pkMask = new Array(PICK_N);
+  var pkTileK = [], pkTileA = [];
   /**
    * Topmost thing under a canvas position (CSS px): an entity, an element or
    * the terrain. Uses the entity buckets of the last drawn frame, and sees
@@ -2519,7 +2594,9 @@
     var cmin = Math.max(rg.c0, Math.floor(lx / 32) - 3), cmax = Math.min(rg.c1, Math.ceil(lx / 32) + 3);
     var dmin = Math.max(rg.d0, Math.floor((ly - 48) / 16) - 1), dmax = Math.min(rg.d1, Math.ceil((ly + (M.maxTop + 8) * 8) / 16));
     if (tile) dmin = Math.max(dmin, R.tileDepth(tile.x, tile.y, rot) - 1);
-    var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0;
+    var els = M.els, stamp = this.stamp, ctx = pickCtx, nB = 0, invK = 1 / k;
+    if (floorDrawers && (!tileFlags || tileFlags.length !== W * H)) rebuildTileFlags();
+    var tf = tileFlags;
     var cl = opt.underground ? null : cliffInfo(rot), lists = cl && cl.count ? cl.lists : null;
     // Draw the batch, each candidate in its own column; the first (topmost) one that covers its pixel wins.
     function test() {
@@ -2559,7 +2636,7 @@
           if (x < 0 || y < 0 || x >= W || y >= H) continue;
           var i = y * W + x, l = o.elements === false ? null : els[i];
           if (pass === 1) {
-            if (!l) continue;
+            if (!l || !(tf[i] & 1)) continue;
             collectFloors(l, null, x, y);
           } else {
             var eh = o.entities !== false && this.hStamp[i] === stamp && this.hStamp.length === W * H ? this.head[i] : -1;
@@ -2570,11 +2647,18 @@
           var ax = (tu - tv) * 32, cy = d * 16 + 16, nOps = opN;
           var mask = lists ? (lists[i] !== undefined ? lists[i] : buildMask(cl, rot, x, y)) : null;
           // copy: the op arrays are reused for the single-op replays of test()
-          var kinds = opK.slice(0, nOps), args = opA.slice(0, nOps);
+          for (var c = 0; c < nOps; c++) { pkTileK[c] = opK[c]; pkTileA[c] = opA[c]; }
           for (var q = nOps - 1; q >= 0; q--) {
-            var kind = kinds[q], a = args[q], target, dr;
+            var kind = pkTileK[q], a = pkTileA[q], target, dr;
+            pkTileA[q] = null;
             if (kind === 2) {
               if (!this.eKind[a]) continue;
+              var spr = this.eSpr[a];
+              if (spr && spr.w > 0 && spr.h > 0 && typeof spr.ax === 'number' && typeof spr.ay === 'number') {
+                var sx0 = Math.round(this.eLx[a] * k) / k - spr.ax;
+                var sy0 = Math.round(this.eLy[a] * k) / k - spr.ay;
+                if (lx + invK <= sx0 || lx >= sx0 + spr.w || ly + invK <= sy0 || ly >= sy0 + spr.h) continue;
+              }
               target = { type: 'entity', kind: this.eKind[a], id: this.eId[a], tile: tile };
             } else {
               dr = drawers[a.t];

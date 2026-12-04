@@ -10,6 +10,7 @@
 
   /** Escape non-Latin-1 characters as \uXXXX (keeps JSON valid). */
   function toAscii(s) {
+    if (!/[^\x00-\xff]/.test(s)) return s;
     return s.replace(/[Ā-￿]/g, function (ch) {
       var h = ch.charCodeAt(0).toString(16);
       return '\\u' + '0000'.slice(h.length) + h;
@@ -95,7 +96,7 @@
     var zl = z.length;
     // Dictionary as prefix/char pairs; strings are rebuilt on demand.
     var dPrefix = new Int32Array(LIMIT + 2), dChar = new Uint8Array(LIMIT + 2);
-    var out = [], piece = [];
+    var out = [], piece = new Uint16Array(8192), pLen = 0;
     var stack = new Uint8Array(LIMIT + 2);
     var prev = -1, prevFirst = 0;
     function read() {
@@ -125,8 +126,14 @@
       first = cur;
       stack[sp++] = cur;
       produced += sp;
-      while (sp > 0) piece.push(stack[--sp]);
-      if (piece.length >= 8192) { out.push(String.fromCharCode.apply(null, piece)); piece.length = 0; }
+      if (pLen + sp < 8192) {
+        while (sp > 0) piece[pLen++] = stack[--sp];
+      } else {
+        while (sp > 0) {
+          piece[pLen++] = stack[--sp];
+          if (pLen === 8192) { out.push(String.fromCharCode.apply(null, piece)); pLen = 0; }
+        }
+      }
       if (prev >= 0) {
         var idx = 256 + c0 - 1;
         dPrefix[idx] = prev;
@@ -136,7 +143,7 @@
       prevFirst = first;
       if (256 + count >= LIMIT) { count = 0; width = 9; prev = -1; }
     }
-    out.push(String.fromCharCode.apply(null, piece));
+    if (pLen > 0) out.push(String.fromCharCode.apply(null, pLen === 8192 ? piece : piece.subarray(0, pLen)));
     return out.join('');
   }
 

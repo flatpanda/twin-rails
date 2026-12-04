@@ -136,34 +136,56 @@
   }
   // Shelf packing: rows of equal height (rounded up to 8 px) filled left to right.
   function alloc(at, w, h, from) {
-    var hh = (h + 7) & ~7, p, s, n, m, best = null;
-    for (n = from || 0; n < at.pages.length; n++) {
-      p = at.pages[n];
-      for (m = 0; m < p.shelves.length; m++) {
-        s = p.shelves[m];
-        if (s.h >= hh && s.h <= hh + 8 && s.x + w <= PAGE && (!best || s.h < best.s.h)) best = { p: p, s: s };
+    var hh = (h + 7) & ~7, b = hh >> 3, pages = at.pages, start = from || 0;
+    var p, s, n, m, list, bestP = null, bestS = null;
+    find: for (n = start; n < pages.length; n++) {
+      p = pages[n];
+      list = p.byH[b];
+      if (list) {
+        for (m = 0; m < list.length; m++) {
+          s = list[m];
+          if (s.x + w <= PAGE) { bestP = p; bestS = s; break find; }
+        }
+      }
+      if (!bestS) {
+        list = p.byH[b + 1];
+        if (list) {
+          for (m = 0; m < list.length; m++) {
+            s = list[m];
+            if (s.x + w <= PAGE) { bestP = p; bestS = s; break; }
+          }
+        }
       }
     }
-    if (!best) {
-      for (n = from || 0; n < at.pages.length && !best; n++) {
-        p = at.pages[n];
-        if (p.y + hh <= PAGE) { s = { y: p.y, h: hh, x: 0 }; p.shelves.push(s); p.y += hh; best = { p: p, s: s }; }
+    if (!bestS) {
+      for (n = start; n < pages.length; n++) {
+        p = pages[n];
+        if (p.y + hh <= PAGE) {
+          s = { y: p.y, x: 0 };
+          (p.byH[b] || (p.byH[b] = [])).push(s);
+          p.y += hh;
+          bestP = p; bestS = s;
+          break;
+        }
       }
     }
-    if (!best) {
+    if (!bestS) {
       makeRoom(PAGE * PAGE * 4, at);
       var cv = spare.pop(), ctx;
       if (cv) { ctx = cv.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, PAGE, PAGE); }
       else { cv = makeCanvas(PAGE, PAGE); ctx = cv.getContext('2d'); }
-      p = { cv: cv, ctx: ctx, shelves: [{ y: 0, h: hh, x: 0 }], y: hh };
+      s = { y: 0, x: 0 };
+      var byH = [];
+      byH[b] = [s];
+      p = { cv: cv, ctx: ctx, byH: byH, y: hh };
       at.pages.push(p);
       at.bytes += PAGE * PAGE * 4;
       totalBytes += PAGE * PAGE * 4;
-      best = { p: p, s: p.shelves[0] };
+      bestP = p; bestS = s;
     }
-    var x = best.s.x;
-    best.s.x += w;
-    return { cv: best.p.cv, ctx: best.p.ctx, x: x, y: best.s.y };
+    var x = bestS.x;
+    bestS.x += w;
+    return { cv: bestP.cv, ctx: bestP.ctx, x: x, y: bestS.y };
   }
   // Drop the pixels of one scale. Sprite handles survive (img = null) and
   // are re-rasterised when drawn again.
@@ -210,16 +232,18 @@
   // pixels (they come back when drawn).
   var PACK_GAP = 20, PACK_MAX = 2400, HOT = 2, WARM = 600, COLD = 1800, MOVE_SHARE = 0.35;
   // Pages the sprites drawn in the last frames lie on, and the pages they need.
+  var spreadStamp = 0;
   function spread(at) {
-    var live = at.live, area = 0, seen = [], n, s, hh;
+    var live = at.live, area = 0, on = 0, stamp = ++spreadStamp, cut = frameNo - HOT, n, s, img;
     for (n = 0; n < live.length; n++) {
       s = live[n];
-      if (s.big || frameNo - s.used > HOT || !s.img) continue;
-      hh = (s.sh + 7) & ~7;
-      area += s.sw * hh;
-      if (seen.indexOf(s.img) < 0) seen.push(s.img);
+      if (s.used < cut || s.big) continue;
+      img = s.img;
+      if (!img) continue;
+      area += s.sw * ((s.sh + 7) & ~7);
+      if (img._sp !== stamp) { img._sp = stamp; on++; }
     }
-    return { on: seen.length, need: Math.max(1, Math.ceil(area / (PAGE * PAGE * 0.8))) };
+    return { on: on, need: Math.max(1, Math.ceil(area / (PAGE * PAGE * 0.8))) };
   }
   // Start a compaction: fresh pages, and the list of sprites whose pixels
   // move there. move() does the work in slices, a frame at a time; until a
@@ -289,8 +313,9 @@
       var made = at.made - at.madeAt;
       at.madeAt = at.made;
       // (only sprites made for the first time are a wave: pixels made again after a compaction let
-      // them go are not, or each compaction's refills reset the wait and the next one follows at once)
-      if (made >= 24) { at.gap = PACK_GAP; at.quiet = 0; continue; }
+      // them go are not, or each compaction's refills reset the wait and the next one follows at once;
+      // small trickles defer compaction via quiet=0 without resetting backoff gap)
+      if (made >= 24) { if (made >= 128) at.gap = PACK_GAP; at.quiet = 0; continue; }
       at.quiet++;
       if (at.quiet < 4 || frameNo - at.packedAt < at.gap || (frameNo & 3)) continue;
       var sp = spread(at);

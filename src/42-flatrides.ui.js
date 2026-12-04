@@ -29,6 +29,16 @@
     items.sort(function (m, q) { return m.d - q.d; });
     return items;
   }
+  function mkPool(n, off) {
+    var pool = [], items = [], i;
+    for (i = 0; i < n; i++) { pool[i] = { x: 0, y: 0, z: 0, f: 0, i: i + off, d: 0 }; items[i] = pool[i]; }
+    return { pool: pool, items: items };
+  }
+  function sortPool(pc, rot) {
+    var pool = pc.pool, items = pc.items, i;
+    for (i = 0; i < pool.length; i++) items[i] = pool[i];
+    return byDepth(items, rot);
+  }
   /** +1 / -1: which side of the model's y axis faces the camera. */
   function nearY(o) { return dep(RX[o.dir](0, 1), RY[o.dir](0, 1), o.rot) > 0 ? 1 : -1; }
   /** Line between two model-space points. */
@@ -54,19 +64,28 @@
   GF.register('carousel', {
     base: function (p, o) { p.cyl(0, 0, 1.3, 0.5, 0.9, o.c1, 16); },
     anim: function (p, o, a, lod) {
-      var ang = spin(a, 1), items = [{ x: 0, y: 0, i: -1 }], i;
-      for (i = 0; i < 16; i++) {
-        var th = ang + (i >> 1) * TAU / 8 + (i & 1) * TAU / 16, r = i & 1 ? 1.02 : 0.62;
-        items.push({ x: Math.cos(th) * r, y: Math.sin(th) * r, i: i });
+      var ang = spin(a, 1), tKey = a.run ? a.T : -1, pc = o._p, i, it;
+      if (!pc) pc = o._p = mkPool(17, -1);
+      if (pc.ang !== ang || pc.rot !== o.rot) {
+        for (i = 0; i < 16; i++) {
+          var th = ang + (i >> 1) * TAU / 8 + (i & 1) * TAU / 16, r = i & 1 ? 1.02 : 0.62;
+          it = pc.pool[i + 1];
+          it.x = Math.cos(th) * r; it.y = Math.sin(th) * r; it.f = face(-it.y, it.x);
+        }
+        sortPool(pc, o.rot);
+        pc.ang = ang; pc.rot = o.rot;
       }
-      byDepth(items, o.rot);
+      if (pc.tKey !== tKey) {
+        for (i = 0; i < 16; i++) pc.pool[i + 1].z = 2 + (tKey >= 0 ? Math.sin(tKey * 0.12 + i * 1.7) * 0.45 : 0);
+        pc.tKey = tKey;
+      }
+      var items = pc.items;
       for (i = 0; i < items.length; i++) {
-        var it = items[i];
+        it = items[i];
         if (it.i < 0) { p.cyl(0, 0, 0.3, 0.9, 8.2, o.c1, 8); continue; }
-        var z = 2 + (a.run ? Math.sin(a.T * 0.12 + it.i * 1.7) * 0.45 : 0);
         p.line(it.x, it.y, 0.9, it.x, it.y, 8.2, '#ead9a0', 1.1);
-        if (!lod) horse(p, it.x, it.y, z, HORSE[it.i % 3]);
-        if (it.i < a.n) rider(p, it.x, it.y, z + 0.8, a.ids[it.i], lod, face(-it.y, it.x), SIT);      // astride, looking the way the horse goes
+        if (!lod) horse(p, it.x, it.y, it.z, HORSE[it.i % 3]);
+        if (it.i < a.n) rider(p, it.x, it.y, it.z + 0.8, a.ids[it.i], lod, it.f, SIT);      // astride, looking the way the horse goes
       }
     },
     front: function (p, o) {
@@ -117,11 +136,35 @@
   GF.register('cups', {
     base: function (p, o) { p.cyl(0, 0, 1.32, 0.5, 0.8, o.c2, 16); },
     anim: function (p, o, a, lod) {
-      var ang = spin(a, 0.5), items = [{ x: 0, y: 0, i: -1 }], i, j;
-      for (i = 0; i < 6; i++) items.push({ x: Math.cos(ang + i * TAU / 6) * 0.84, y: Math.sin(ang + i * TAU / 6) * 0.84, i: i });
-      byDepth(items, o.rot);
+      var ang = spin(a, 0.5), pc = o._p, i, j, it;
+      if (!pc) {
+        pc = o._p = mkPool(7, -1);
+        for (i = 1; i < 7; i++) { pc.pool[i].rx = [0, 0, 0]; pc.pool[i].ry = [0, 0, 0]; pc.pool[i].rf = [0, 0, 0]; }
+      }
+      if (pc.ang !== ang || pc.rot !== o.rot) {
+        for (i = 0; i < 6; i++) {
+          it = pc.pool[i + 1];
+          it.x = Math.cos(ang + i * TAU / 6) * 0.84; it.y = Math.sin(ang + i * TAU / 6) * 0.84;
+        }
+        sortPool(pc, o.rot);
+        pc.ang = ang; pc.rot = o.rot; pc.rAng = NaN;
+      }
+      if (a.n > 0) {
+        var mul = byMode(a, 1.5, 3, 5);
+        if (pc.rAng !== ang || pc.mul !== mul) {
+          for (i = 0; i < 6; i++) {
+            it = pc.pool[i + 1];
+            for (j = 0; j < 3; j++) {
+              var th = -ang * mul + j * TAU / 3 + i, cs = Math.cos(th), sn = Math.sin(th);
+              it.rx[j] = it.x + cs * 0.12; it.ry[j] = it.y + sn * 0.12; it.rf[j] = face(-cs, -sn);
+            }
+          }
+          pc.rAng = ang; pc.mul = mul;
+        }
+      }
+      var items = pc.items;
       for (i = 0; i < items.length; i++) {
-        var it = items[i];
+        it = items[i];
         if (it.i < 0) {
           p.cyl(0, 0, 0.3, 0.8, 2.6, o.c1, 8);
           p.cone(0, 0, 0.3, 2.6, 3.5, o.c0, 8);
@@ -131,8 +174,7 @@
         p.cyl(it.x, it.y, 0.27, 0.8, 1.7, it.i & 1 ? o.c0 : o.c1, 6, '#fbfaf5');
         for (j = 0; j < 3; j++) {
           if (it.i * 3 + j >= a.n) break;
-          var th = -ang * byMode(a, 1.5, 3, 5) + j * TAU / 3 + it.i;
-          rider(p, it.x + Math.cos(th) * 0.12, it.y + Math.sin(th) * 0.12, 1.5, a.ids[it.i * 3 + j], lod, face(-Math.cos(th), -Math.sin(th)), BUST);
+          rider(p, it.rx[j], it.ry[j], 1.5, a.ids[it.i * 3 + j], lod, it.rf[j], BUST);
         }
       }
     },
@@ -151,16 +193,24 @@
       for (var i = 0; i < 3; i++) p.box(ps[i].x - 0.06, ps[i].y - 0.06, 0.5, ps[i].x + 0.06, ps[i].y + 0.06, 6.6, o.c0);
     },
     anim: function (p, o, a, lod) {
-      var t = a.T * 0.021, items = [], i, fx = RX[o.dir], fy = RY[o.dir];
-      for (i = 0; i < 6; i++) {
-        var mx = (o.mx - 0.55) * Math.sin(t * (1 + 0.23 * i) + i * 2.1), my = (o.my - 0.5) * Math.sin(t * (1.3 - 0.17 * i) + i * 1.3 + 0.6);
-        // (its velocity: the derivative of the two sines)
-        var vx = (o.mx - 0.55) * (1 + 0.23 * i) * Math.cos(t * (1 + 0.23 * i) + i * 2.1), vy = (o.my - 0.5) * (1.3 - 0.17 * i) * Math.cos(t * (1.3 - 0.17 * i) + i * 1.3 + 0.6);
-        items.push({ x: fx(mx, my), y: fy(mx, my), i: i, f: mface(o, vx, vy) });
+      var t = a.T * 0.021, pc = o._p, i, it;
+      if (!pc) pc = o._p = mkPool(6, 0);
+      if (pc.t !== t || pc.rot !== o.rot || pc.dir !== o.dir) {
+        var fx = RX[o.dir], fy = RY[o.dir];
+        for (i = 0; i < 6; i++) {
+          var a1 = t * (1 + 0.23 * i) + i * 2.1, a2 = t * (1.3 - 0.17 * i) + i * 1.3 + 0.6;
+          var mx = (o.mx - 0.55) * Math.sin(a1), my = (o.my - 0.5) * Math.sin(a2);
+          // (its velocity: the derivative of the two sines)
+          var vx = (o.mx - 0.55) * (1 + 0.23 * i) * Math.cos(a1), vy = (o.my - 0.5) * (1.3 - 0.17 * i) * Math.cos(a2);
+          it = pc.pool[i];
+          it.x = fx(mx, my); it.y = fy(mx, my); it.f = mface(o, vx, vy);
+        }
+        sortPool(pc, o.rot);
+        pc.t = t; pc.rot = o.rot; pc.dir = o.dir;
       }
-      byDepth(items, o.rot);
+      var items = pc.items;
       for (i = 0; i < 6; i++) {
-        var it = items[i];
+        it = items[i];
         p.disc(it.x, it.y, 0.72, 0.24, DARK);
         p.disc(it.x, it.y, 1.0, 0.2, it.i % 3 === 0 ? o.c0 : it.i % 3 === 1 ? o.c1 : o.c2);
         p.line(it.x, it.y, 1, it.x, it.y, 6.5, 'rgba(60,64,78,0.6)', 0.8);
@@ -185,15 +235,39 @@
   GF.register('ferris', {
     base: function (p, o) { aFrame(p, o, -nearY(o) * 0.5, 1.15, FHUB, o.c1, 3.4); },
     anim: function (p, o, a, lod) {
-      var ang = spin(a, 1), fx = RX[o.dir], fy = RY[o.dir], ny = nearY(o), c = p.ctx, i, k, side;
-      var rimF = [], rimN = [], inF = [], inN = [], yF = -ny * FRIM, yN = ny * FRIM;
-      for (i = 0; i <= 24; i++) {
-        var th = ang + i * TAU / 24, mx = Math.cos(th) * FR, z = FHUB + Math.sin(th) * FR * 5, zi = FHUB + Math.sin(th) * FR * 2.75;
-        rimF.push(fx(mx, yF), fy(mx, yF), z); rimN.push(fx(mx, yN), fy(mx, yN), z);
-        inF.push(fx(mx * 0.55, yF), fy(mx * 0.55, yF), zi); inN.push(fx(mx * 0.55, yN), fy(mx * 0.55, yN), zi);
+      var ang = spin(a, 1), pc = o._p, c = p.ctx, i, k, side;
+      if (!pc) {
+        pc = o._p = { rimF: new Array(75), rimN: new Array(75), inF: new Array(75), inN: new Array(75), order: new Array(12), gond: new Array(12) };
+        for (i = 0; i < 12; i++) pc.gond[i] = { gz: 0, x0: 0, y0: 0, x1: 0, y1: 0, cx: 0, cy: 0, rx0: 0, ry0: 0, rx1: 0, ry1: 0, tx0: 0, ty0: 0, tx1: 0, ty1: 0 };
       }
+      var rimF = pc.rimF, rimN = pc.rimN, inF = pc.inF, inN = pc.inN;
+      if (pc.ang !== ang || pc.rot !== o.rot || pc.prot !== p.rot || pc.dir !== o.dir) {
+        var fx = RX[o.dir], fy = RY[o.dir], ny = nearY(o), yF = -ny * FRIM, yN = ny * FRIM;
+        for (i = 0; i <= 24; i++) {
+          var th = ang + i * TAU / 24, mx = Math.cos(th) * FR, z = FHUB + Math.sin(th) * FR * 5, zi = FHUB + Math.sin(th) * FR * 2.75, j = i * 3;
+          rimF[j] = fx(mx, yF); rimF[j + 1] = fy(mx, yF); rimF[j + 2] = z;
+          rimN[j] = fx(mx, yN); rimN[j + 1] = fy(mx, yN); rimN[j + 2] = z;
+          inF[j] = fx(mx * 0.55, yF); inF[j + 1] = fy(mx * 0.55, yF); inF[j + 2] = zi;
+          inN[j] = fx(mx * 0.55, yN); inN[j + 1] = fy(mx * 0.55, yN); inN[j + 2] = zi;
+        }
+        var order = pc.order, prot = p.rot;
+        for (i = 0; i < 12; i++) {
+          order[i] = i;
+          var gm = Math.cos(ang + i * TAU / 12) * FR, gz = FHUB + Math.sin(ang + i * TAU / 12) * FR * 5, g = pc.gond[i];
+          g.gz = gz;
+          g.x0 = fx(gm - 0.17, -0.1); g.y0 = fy(gm - 0.17, -0.1); g.x1 = fx(gm + 0.17, 0.1); g.y1 = fy(gm + 0.17, 0.1);
+          g.cx = fx(gm, 0); g.cy = fy(gm, 0);
+          g.rx0 = fx(gm - 0.08, 0); g.ry0 = fy(gm - 0.08, 0); g.rx1 = fx(gm + 0.08, 0); g.ry1 = fy(gm + 0.08, 0);
+          g.tx0 = fx(gm - 0.2, -0.13); g.ty0 = fy(gm - 0.2, -0.13); g.tx1 = fx(gm + 0.2, 0.13); g.ty1 = fy(gm + 0.2, 0.13);
+        }
+        order.sort(function (m, q) { return GF.depth(rimN[m * 6], rimN[m * 6 + 1], prot) - GF.depth(rimN[q * 6], rimN[q * 6 + 1], prot); });
+        pc.hubFx = fx(0, yF); pc.hubFy = fy(0, yF); pc.hubNx = fx(0, yN); pc.hubNy = fy(0, yN);
+        pc.rFace = mface(o, 0, ny);
+        pc.ang = ang; pc.rot = o.rot; pc.prot = prot; pc.dir = o.dir;
+      }
+      var c0d = X.shade(o.c0, 0.82);
       if (lod) {
-        p.path(rimF, X.shade(o.c0, 0.82), 5);
+        p.path(rimF, c0d, 5);
         p.path(rimN, o.c0, 5);
         for (i = 0; i < 12; i++) {
           var lx = p.sx(rimN[i * 6], rimN[i * 6 + 1]), ly = p.sy(rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2]);
@@ -203,27 +277,25 @@
       }
       var steel = 'rgba(84,90,108,0.9)';
       // the far rim with its spokes
-      for (i = 0; i < 12; i++) p.line(fx(0, yF), fy(0, yF), FHUB, rimF[i * 6], rimF[i * 6 + 1], rimF[i * 6 + 2], steel, 1.5);
+      for (i = 0; i < 12; i++) p.line(pc.hubFx, pc.hubFy, FHUB, rimF[i * 6], rimF[i * 6 + 1], rimF[i * 6 + 2], steel, 1.5);
       p.path(inF, o.c2, 1.3);
-      p.path(rimF, X.shade(o.c0, 0.82), 3);
+      p.path(rimF, c0d, 3);
       // the gondolas, those farther from the camera first
-      var order = [];
-      for (i = 0; i < 12; i++) order.push(i);
-      order.sort(function (m, q) { return GF.depth(rimN[m * 6], rimN[m * 6 + 1], p.rot) - GF.depth(rimN[q * 6], rimN[q * 6 + 1], p.rot); });
+      var ord = pc.order, gond = pc.gond, rf = pc.rFace;
+      var top0 = { top: X.shade(o.c0, 0.5) }, top2 = { top: X.shade(o.c2, 0.5) }, rcol0 = X.shade(o.c0, 0.75), rcol2 = X.shade(o.c2, 0.75);
       for (k = 0; k < 12; k++) {
-        i = order[k];
-        var gm = Math.cos(ang + i * TAU / 12) * FR, gz = FHUB + Math.sin(ang + i * TAU / 12) * FR * 5, col = i & 1 ? o.c2 : o.c0;
-        var x0 = fx(gm - 0.17, -0.1), y0 = fy(gm - 0.17, -0.1), x1 = fx(gm + 0.17, 0.1), y1 = fy(gm + 0.17, 0.1), cx = fx(gm, 0), cy = fy(gm, 0);
+        i = ord[k];
+        var g = gond[i], gz = g.gz, odd = i & 1, col = odd ? o.c2 : o.c0;
         p.line(rimF[i * 6], rimF[i * 6 + 1], gz, rimN[i * 6], rimN[i * 6 + 1], gz, DARK, 1.6);           // the axle it hangs from
-        p.line(cx, cy, gz, cx, cy, gz - 0.4, DARK, 1.2);
+        p.line(g.cx, g.cy, gz, g.cx, g.cy, gz - 0.4, DARK, 1.2);
         // an open tub (its dark top reads as the inside), the riders in it, the roof over them
-        p.box(x0, y0, gz - 3.3, x1, y1, gz - 2.3, col, { top: X.shade(col, 0.5) });
-        for (side = 0; side < 2; side++) if (i * 2 + side < a.n) GF.rider(p, fx(gm + (side ? 0.08 : -0.08), 0), fy(gm + (side ? 0.08 : -0.08), 0), gz - 2.2, a.ids[i * 2 + side], false, mface(o, 0, ny), BUST);
-        p.box(fx(gm - 0.2, -0.13), fy(gm - 0.2, -0.13), gz - 0.6, fx(gm + 0.2, 0.13), fy(gm + 0.2, 0.13), gz - 0.38, X.shade(col, 0.75));
+        p.box(g.x0, g.y0, gz - 3.3, g.x1, g.y1, gz - 2.3, col, odd ? top2 : top0);
+        for (side = 0; side < 2; side++) if (i * 2 + side < a.n) GF.rider(p, side ? g.rx1 : g.rx0, side ? g.ry1 : g.ry0, gz - 2.2, a.ids[i * 2 + side], false, rf, BUST);
+        p.box(g.tx0, g.ty0, gz - 0.6, g.tx1, g.ty1, gz - 0.38, odd ? rcol2 : rcol0);
       }
       // the near rim over them
       p.path(inN, o.c2, 1.3);
-      for (i = 0; i < 12; i++) p.line(fx(0, yN), fy(0, yN), FHUB, rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2], steel, 1.5);
+      for (i = 0; i < 12; i++) p.line(pc.hubNx, pc.hubNy, FHUB, rimN[i * 6], rimN[i * 6 + 1], rimN[i * 6 + 2], steel, 1.5);
       p.path(rimN, o.c0, 3);
     },
     front: function (p, o) {
@@ -289,37 +361,56 @@
     for (i = 0; i < walls.length; i++) if (!walls[i].c) walls[i].c = (i * 7) % 3 ? 0 : 1;
     return walls;
   }
-  function mazeWall(p, o, w) { p.box(w.b[0], w.b[1], 0.5, w.b[2], w.b[3], w.z, w.c === 2 ? o.c1 : w.c ? X.shade(o.c0, 0.9) : o.c0); }
-  var mazeMen = [];
+  function mazeWall(p, o, w, c0s) { p.box(w.b[0], w.b[1], 0.5, w.b[2], w.b[3], w.z, w.c === 2 ? o.c1 : w.c ? (c0s || X.shade(o.c0, 0.9)) : o.c0); }
   GF.register('maze', {
     fence: false, platform: '#cdbf96',
     base: function (p, o) {
-      var walls = mazeWalls(o.dir, o.rot);
-      for (var i = 0; i < walls.length; i++) mazeWall(p, o, walls[i]);
+      var walls = mazeWalls(o.dir, o.rot), c0s = X.shade(o.c0, 0.9);
+      for (var i = 0; i < walls.length; i++) mazeWall(p, o, walls[i], c0s);
     },
     anim: function (p, o, a, lod) {
       if (!a.n) return;
-      var n = MZ.n, s = 3.8 / n, len = MZ.path.length, t = a.run ? a.T * 0.018 : 0, i, k = 0;
+      var tKey = a.run ? a.T : -1, pc = o._p, i, k = 0;
+      if (!pc) pc = o._p = { pool: [], men: [] };
+      if (pc.tKey !== tKey || pc.rot !== o.rot || pc.prot !== p.rot || pc.dir !== o.dir || pc.n !== a.n) {
+        var n = MZ.n, s = 3.8 / n, len = MZ.path.length, t = tKey >= 0 ? tKey * 0.018 : 0;
+        var pool = pc.pool, men = pc.men;
+        for (i = 0; i < a.n; i++) {
+          var q = (t + i * 5.37) % (len - 1), c = Math.floor(q), f = q - c, A0 = MZ.path[c], B0 = MZ.path[c + 1];
+          var m = pool[i] || (pool[i] = { x: 0, y: 0, d: 0, sx: 0, i: i, f: 0, w: 0 });
+          m.x = -1.9 + (A0[0] + (B0[0] - A0[0]) * f + 0.5) * s; m.y = -1.9 + (A0[1] + (B0[1] - A0[1]) * f + 0.5) * s;
+          m.d = dep(m.x, m.y, o.rot); m.sx = p.sx(m.x, m.y); m.i = i;
+          m.f = face(B0[0] - A0[0], B0[1] - A0[1]); m.w = tKey >= 0 ? Math.floor(q * 6) & 1 : -1;      // heading and stride
+          men[i] = m;
+        }
+        men.length = a.n;
+        men.sort(function (u, v) { return u.d - v.d; });
+        var walls = mazeWalls(o.dir, o.rot), lo = 0, hi = walls.length, minD = men[0].d;
+        while (lo < hi) {
+          var mid = (lo + hi) >> 1;
+          if (walls[mid].d < minD) lo = mid + 1;
+          else hi = mid;
+        }
+        pc.walls = walls; pc.firstWall = lo;
+        pc.tKey = tKey; pc.rot = o.rot; pc.prot = p.rot; pc.dir = o.dir; pc.n = a.n;
+      }
+      var men = pc.men;
+      if (lod) { for (i = 0; i < a.n; i++) rider(p, men[i].x, men[i].y, 1.6, a.ids[men[i].i], true); return; }
       // The visitors walk on the ground between the hedges: they are drawn in
-      // depth order together with the hedges, which are painted once more so
-      // that the ones in front hide all but head and shoulders.
-      for (i = 0; i < a.n; i++) {
-        var q = (t + i * 5.37) % (len - 1), c = Math.floor(q), f = q - c, A0 = MZ.path[c], B0 = MZ.path[c + 1];
-        var m = mazeMen[i] || (mazeMen[i] = { x: 0, y: 0, d: 0, id: 0, f: 0, w: 0 });
-        m.x = -1.9 + (A0[0] + (B0[0] - A0[0]) * f + 0.5) * s; m.y = -1.9 + (A0[1] + (B0[1] - A0[1]) * f + 0.5) * s;
-        m.d = dep(m.x, m.y, o.rot); m.id = a.ids[i];
-        m.f = face(B0[0] - A0[0], B0[1] - A0[1]); m.w = a.run ? Math.floor(q * 6) & 1 : -1;      // heading and stride
-      }
-      mazeMen.length = a.n;
-      mazeMen.sort(function (u, v) { return u.d - v.d; });
-      if (lod) { for (i = 0; i < a.n; i++) rider(p, mazeMen[i].x, mazeMen[i].y, 1.6, mazeMen[i].id, true); return; }
-      var walls = mazeWalls(o.dir, o.rot);
-      function man(v) { rider(p, v.x, v.y, 0.5, v.id, false, v.f, v.w < 0 ? STAND : WALK, v.w); }       // on his feet, on the ground
+      // depth order together with the hedges, skipping walls strictly behind
+      // the backmost visible visitor (already drawn by base).
+      var walls = pc.walls, c0s = X.shade(o.c0, 0.9), cull = p.cull, xa = p.xa - 16, xb = p.xb + 16, v;
       for (i = 0; i < walls.length; i++) {
-        while (k < a.n && mazeMen[k].d <= walls[i].d) man(mazeMen[k++]);
-        mazeWall(p, o, walls[i]);
+        while (k < a.n && men[k].d <= walls[i].d) {
+          v = men[k++];
+          if (!cull || (v.sx >= xa && v.sx <= xb)) rider(p, v.x, v.y, 0.5, a.ids[v.i], false, v.f, v.w < 0 ? STAND : WALK, v.w);      // on his feet, on the ground
+        }
+        mazeWall(p, o, walls[i], c0s);
       }
-      while (k < a.n) man(mazeMen[k++]);
+      while (k < a.n) {
+        v = men[k++];
+        if (!cull || (v.sx >= xa && v.sx <= xb)) rider(p, v.x, v.y, 0.5, a.ids[v.i], false, v.f, v.w < 0 ? STAND : WALK, v.w);
+      }
     },
     front: function (p, o) {
       // the flag in the middle, and the beam over the gate
@@ -452,16 +543,21 @@
     base: function (p, o) { p.cyl(0, 0, 0.5, 0.5, 1.5, o.c2, 10); },
     anim: function (p, o, a, lod) {
       // (the chairs swing out as far as the fence, 1.43 tiles from the middle, and no farther: huts stand beyond it)
-      var v = plateau(a, 0.22), ang = spin(a, 1), top = 13 + 1.6 * v, out = 0.1 + 0.48 * v, i, c = p.ctx;
-      var r1 = 0.8 + Math.sin(out) * 1.15, z1 = top - Math.cos(out) * 5.75, items = [];
-      for (i = 0; i < 20; i++) {
-        var th = ang + i * TAU / 20;
-        items.push({ x: Math.cos(th) * r1, y: Math.sin(th) * r1, cx: Math.cos(th) * 0.8, cy: Math.sin(th) * 0.8, i: i });
+      var v = plateau(a, 0.22), ang = spin(a, 1), pc = o._p, i, c = p.ctx, it;
+      if (!pc) pc = o._p = mkPool(20, 0);
+      if (pc.ang !== ang || pc.v !== v || pc.rot !== o.rot) {
+        var top0 = 13 + 1.6 * v, out = 0.1 + 0.48 * v, r1 = 0.8 + Math.sin(out) * 1.15, z10 = top0 - Math.cos(out) * 5.75;
+        for (i = 0; i < 20; i++) {
+          var th = ang + i * TAU / 20, cs = Math.cos(th), sn = Math.sin(th);
+          it = pc.pool[i];
+          it.x = cs * r1; it.y = sn * r1; it.cx = cs * 0.8; it.cy = sn * 0.8; it.f = face(-it.y, it.x);
+        }
+        sortPool(pc, o.rot);
+        pc.ang = ang; pc.v = v; pc.rot = o.rot; pc.top = top0; pc.z1 = z10;
       }
-      byDepth(items, o.rot);
-      var col = false;
+      var items = pc.items, top = pc.top, z1 = pc.z1, col = false;
       for (i = 0; i < 20; i++) {
-        var it = items[i];
+        it = items[i];
         if (!col && it.d > 0) { p.cyl(0, 0, 0.2, 1.5, top, o.c2, 8); col = true; }
         if (!lod) p.line(it.cx, it.cy, top, it.x, it.y, z1 + 1, 'rgba(70,74,90,0.7)', 0.8);
         // the chair: a seat with a back; its rider sits in it
@@ -469,7 +565,7 @@
         c.fillStyle = DARK;
         if (lod) c.fillRect(hx - 2, hy - 3, 4, 3);
         else { c.fillRect(hx - 3.4, hy - 1.6, 6.8, 2.2); c.fillRect(hx - 3.4, hy - 6.5, 1.1, 5.4); c.fillRect(hx + 2.3, hy - 6.5, 1.1, 5.4); }
-        if (it.i < a.n) rider(p, it.x, it.y, z1 + 0.15, a.ids[it.i], lod, face(-it.y, it.x), SIT);
+        if (it.i < a.n) rider(p, it.x, it.y, z1 + 0.15, a.ids[it.i], lod, it.f, SIT);
       }
       if (!col) p.cyl(0, 0, 0.2, 1.5, top, o.c2, 8);
       p.cyl(0, 0, 0.93, top, top + 1.3, o.c0, 12);
@@ -511,19 +607,26 @@
   GF.register('spinner', {
     base: function (p, o) { p.frustum(0, 0, 0.6, 0.3, 0.5, 4.6, o.c2, 8); },
     anim: function (p, o, a, lod) {
-      var v = plateau(a, 0.2), tilt = byMode(a, 0.5, 0.78, 0.98) * v, ang = spin(a, 1), ct = Math.cos(tilt), st = Math.sin(tilt), items = [{ x: 0, y: 0, i: -1 }], i;
-      for (i = 0; i < 8; i++) {
-        var th = ang + i * TAU / 8, r = 1.18;
-        items.push({ x: r * Math.cos(th) * ct, y: r * Math.sin(th), z: 6.6 + 5 * r * Math.cos(th) * st, i: i });
+      var v = plateau(a, 0.2), tilt = byMode(a, 0.5, 0.78, 0.98) * v, ang = spin(a, 1), pc = o._p, i, it;
+      if (!pc) pc = o._p = mkPool(9, -1);
+      if (pc.ang !== ang || pc.tilt !== tilt || pc.rot !== o.rot) {
+        var ct = Math.cos(tilt), st = Math.sin(tilt);
+        for (i = 0; i < 8; i++) {
+          var th = ang + i * TAU / 8, cs = Math.cos(th), sn = Math.sin(th), r = 1.18;
+          it = pc.pool[i + 1];
+          it.x = r * cs * ct; it.y = r * sn; it.z = 6.6 + 5 * r * cs * st; it.f = face(it.x, it.y);
+        }
+        sortPool(pc, o.rot);
+        pc.ang = ang; pc.tilt = tilt; pc.rot = o.rot;
       }
-      byDepth(items, o.rot);
+      var items = pc.items;
       for (i = 0; i < items.length; i++) {
-        var it = items[i];
+        it = items[i];
         if (it.i < 0) { p.cyl(0, 0, 0.16, 4.6, 6.6, o.c2, 6); p.ball(0, 0, 6.8, 0.13, o.c1); continue; }
         p.line(0, 0, 6.6, it.x, it.y, it.z, o.c1, 2.4);
         p.disc(it.x, it.y, it.z, 0.2, it.i & 1 ? o.c0 : o.c2);
-        if (it.i * 2 < a.n) rider(p, it.x - 0.06, it.y, it.z + 0.2, a.ids[it.i * 2], lod, face(it.x, it.y), SIT);
-        if (it.i * 2 + 1 < a.n) rider(p, it.x + 0.06, it.y + 0.05, it.z + 0.2, a.ids[it.i * 2 + 1], lod, face(it.x, it.y), SIT);
+        if (it.i * 2 < a.n) rider(p, it.x - 0.06, it.y, it.z + 0.2, a.ids[it.i * 2], lod, it.f, SIT);
+        if (it.i * 2 + 1 < a.n) rider(p, it.x + 0.06, it.y + 0.05, it.z + 0.2, a.ids[it.i * 2 + 1], lod, it.f, SIT);
       }
     },
   });
@@ -581,23 +684,31 @@
     },
     anim: function (p, o, a, lod) {
       // (PMAX is as far as the plot allows: the wild mode swings as high, quicker, and spins its ring harder)
-      var th = PMAX * byMode(a, 0.72, 1, 1) * (a.run ? Math.pow(Math.sin(Math.PI * a.u), 0.7) : 0) * Math.sin(a.T * TAU / a.ct), ct = Math.cos(th), st = Math.sin(th);
-      var hs = PARM * st / 5, hz = PTOP - PARM * ct, sp = a.run ? a.T * byMode(a, 0.03, 0.05, 0.085) : 0, hx = pendX(o, hs, 0), hy = pendY(o, hs, 0), items = [{ x: hx, y: hy, i: -1 }], i, ring = [];
-      for (i = 0; i < 16; i++) {
-        var ph = sp + i * TAU / 16, s = hs + PRING * Math.cos(ph) * ct, ax = PRING * Math.sin(ph);
-        var it = { x: pendX(o, s, ax), y: pendY(o, s, ax), z: hz + 5 * PRING * Math.cos(ph) * st, i: i };
-        items.push(it);
-        ring.push(it.x, it.y, it.z);
+      var th = PMAX * byMode(a, 0.72, 1, 1) * (a.run ? Math.pow(Math.sin(Math.PI * a.u), 0.7) : 0) * Math.sin(a.T * TAU / a.ct);
+      var sp = a.run ? a.T * byMode(a, 0.03, 0.05, 0.085) : 0, pc = o._p, i;
+      if (!pc) { pc = o._p = mkPool(17, -1); pc.ring = new Array(51); }
+      if (pc.th !== th || pc.sp !== sp || pc.rot !== o.rot || pc.dir !== o.dir) {
+        var ct = Math.cos(th), st = Math.sin(th), hs = PARM * st / 5, hz0 = PTOP - PARM * ct;
+        var hx0 = pendX(o, hs, 0), hy0 = pendY(o, hs, 0), ring0 = pc.ring;
+        pc.pool[0].x = hx0; pc.pool[0].y = hy0;
+        for (i = 0; i < 16; i++) {
+          var ph = sp + i * TAU / 16, cp = Math.cos(ph), sp0 = Math.sin(ph), s = hs + PRING * cp * ct, ax = PRING * sp0;
+          var it = pc.pool[i + 1];
+          it.x = pendX(o, s, ax); it.y = pendY(o, s, ax); it.z = hz0 + 5 * PRING * cp * st; it.f = face(it.x - hx0, it.y - hy0);
+          ring0[i * 3] = it.x; ring0[i * 3 + 1] = it.y; ring0[i * 3 + 2] = it.z;
+        }
+        ring0[48] = ring0[0]; ring0[49] = ring0[1]; ring0[50] = ring0[2];
+        sortPool(pc, o.rot);
+        pc.th = th; pc.sp = sp; pc.rot = o.rot; pc.dir = o.dir; pc.hx = hx0; pc.hy = hy0; pc.hz = hz0;
       }
-      ring.push(ring[0], ring[1], ring[2]);
+      var hx = pc.hx, hy = pc.hy, hz = pc.hz, items = pc.items;
       p.line(0, 0, PTOP, hx, hy, hz, o.c2, 4.2);
-      p.path(ring, o.c1, 2.4);
-      byDepth(items, o.rot);
+      p.path(pc.ring, o.c1, 2.4);
       for (i = 0; i < items.length; i++) {
         var q = items[i];
         if (q.i < 0) { p.ball(q.x, q.y, hz, 0.13, o.c1); continue; }
         if (!lod) p.line(hx, hy, hz, q.x, q.y, q.z, 'rgba(70,74,90,0.6)', 0.9);
-        if (q.i < a.n) rider(p, q.x, q.y, q.z + 0.2, a.ids[q.i], lod, face(q.x - hx, q.y - hy), SIT);
+        if (q.i < a.n) rider(p, q.x, q.y, q.z + 0.2, a.ids[q.i], lod, q.f, SIT);
       }
     },
     front: function (p, o) {
